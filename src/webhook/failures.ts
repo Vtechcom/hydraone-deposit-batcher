@@ -7,16 +7,19 @@ import type { OperatorWarning, TransferEvent } from '../ports.ts';
 
 type Event = Pick<TransferEvent, 'type' | 'txHash'>;
 
+/** A given up event is counted and shown this long. */
+const GIVEN_UP_DAYS = 7;
+
 export interface DeliveryFailures {
   record(event: Event, failure: { reason: string; givenUp: boolean; at: number }): void;
   /** The event was delivered after all. */
   clear(event: Event): void;
-  /** Nothing while no event is waiting or given up. */
+  /** Nothing while no event is waiting, or was given up in the last seven days. */
   warnings(): OperatorWarning[];
   close(): void;
 }
 
-export function openDeliveryFailures(path: string): DeliveryFailures {
+export function openDeliveryFailures(path: string, now: () => number = Date.now): DeliveryFailures {
   const db = new DatabaseSync(path, { timeout: 5_000 });
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -33,13 +36,12 @@ export function openDeliveryFailures(path: string): DeliveryFailures {
     INSERT OR REPLACE INTO failed_deliveries (type, tx_hash, reason, given_up, failed_at) VALUES (?, ?, ?, ?, ?)
   `);
   const remove = db.prepare('DELETE FROM failed_deliveries WHERE type = ? AND tx_hash = ?');
-  const count = db.prepare(`
-    SELECT count(*) FILTER (WHERE given_up = 0) AS waiting, count(*) FILTER (WHERE given_up = 1) AS given_up
-    FROM failed_deliveries
-  `);
-  const last = db.prepare(
-    'SELECT type, tx_hash, reason, failed_at FROM failed_deliveries ORDER BY failed_at DESC LIMIT 1',
+  // What still counts: every event waiting, and those given up since the time given.
+  const counted = 'FROM failed_deliveries WHERE given_up = 0 OR failed_at > ?';
+  const count = db.prepare(
+    `SELECT count(*) FILTER (WHERE given_up = 0) AS waiting, count(*) FILTER (WHERE given_up = 1) AS given_up ${counted}`,
   );
+  const last = db.prepare(`SELECT type, tx_hash, reason, failed_at ${counted} ORDER BY failed_at DESC LIMIT 1`);
 
   return {
     record({ type, txHash }, { reason, givenUp, at }) {
@@ -49,15 +51,17 @@ export function openDeliveryFailures(path: string): DeliveryFailures {
       remove.run(type, txHash);
     },
     warnings() {
-      const latest = last.get() as { type: string; tx_hash: string; reason: string; failed_at: number } | undefined;
+      const since = now() - GIVEN_UP_DAYS * 24 * 60 * 60 * 1000;
+      const latest = last.get(since) as { type: string; tx_hash: string; reason: string; failed_at: number } | undefined;
       if (!latest) return [];
-      const { waiting, given_up } = count.get() as { waiting: number; given_up: number };
+      const { waiting, given_up } = count.get(since) as { waiting: number; given_up: number };
       const when = new Date(latest.failed_at).toISOString();
       return [
         {
           code: 'WEBHOOK_DELIVERY',
           message:
-            `Events not reported to HydraOne: ${waiting} waiting to be sent again, ${given_up} given up. ` +
+            `Events not reported to HydraOne: ${waiting} waiting to be sent again, ` +
+            `${given_up} given up in the last ${GIVEN_UP_DAYS} days. ` +
             `Last failure: ${latest.reason}, ${latest.type} ${latest.tx_hash}, ${when}.`,
         },
       ];

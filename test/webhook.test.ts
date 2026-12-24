@@ -31,7 +31,7 @@ function setup(answers: (number | Error)[]) {
   const core = createFakeCore(undefined, () => clock.time);
   const sent: { url: string; headers: Record<string, string>; body: string }[] = [];
   const logs: string[] = [];
-  const failures = openDeliveryFailures(':memory:');
+  const failures = openDeliveryFailures(':memory:', () => clock.time);
   let active = true;
   const sender = createWebhookSender({
     outbox: core,
@@ -142,7 +142,7 @@ describe('webhook', () => {
       {
         code: 'WEBHOOK_DELIVERY',
         message:
-          'Events not reported to HydraOne: 1 waiting to be sent again, 1 given up. ' +
+          'Events not reported to HydraOne: 1 waiting to be sent again, 1 given up in the last 7 days. ' +
           `Last failure: HTTP 422, bridge.deposited ${'cd'.repeat(32)}, 2027-01-01T00:01:00.001Z.`,
       },
     ]);
@@ -150,13 +150,16 @@ describe('webhook', () => {
     clock.time += RETRY_DELAYS[0]!;
     await sender.deliverPending();
     expect(failures.warnings()[0]!.message).toContain('0 waiting to be sent again, 1 given up');
+    // Given up more than seven days ago, it is no longer the operator's news.
+    clock.time += 7 * 24 * 60 * 60 * 1000;
+    expect(failures.warnings()).toEqual([]);
   });
 
   it('still tells it after a restart', () => {
     const directory = mkdtempSync(join(tmpdir(), 'batcher-webhook-'));
     const path = join(directory, 'webhook.db');
     const before = openDeliveryFailures(path);
-    before.record(event(1), { reason: 'HTTP 422', givenUp: true, at: 0 });
+    before.record(event(1), { reason: 'HTTP 422', givenUp: true, at: Date.now() });
     before.close();
     const after = openDeliveryFailures(path);
     expect(after.warnings()[0]!.message).toContain('1 given up');
