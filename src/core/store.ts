@@ -4,6 +4,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
 import type { Transfer, TransferEvent, TransferKind, TransferStatus } from '../ports.ts';
+import { msToSlot } from './ledger.ts';
 
 export interface TransferRow {
   /** The order: `txHash#index`. */
@@ -313,7 +314,7 @@ export class Store {
   prune(): void {
     const before = this.#now() - 24 * 60 * 60 * 1000;
     this.#db.prepare("DELETE FROM transfers WHERE status = 'expired' AND seen = 0 AND updated_at < ?").run(before);
-    this.#db.prepare("DELETE FROM cancels WHERE status = 'built' AND valid_to < ?").run(Math.floor(before / 1000) - 1655683200);
+    this.#db.prepare("DELETE FROM cancels WHERE status = 'built' AND valid_to < ?").run(msToSlot(before));
   }
 
   stats(game: string) {

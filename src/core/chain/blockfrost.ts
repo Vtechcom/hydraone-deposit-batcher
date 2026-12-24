@@ -158,8 +158,10 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
         inputs: tx.inputs
           .filter((i) => !i.collateral && !i.reference)
           .map((i) => ({ address: i.address, txHash: i.tx_hash, index: i.output_index })),
+        // In the order of their index: a reference `#n` is looked up by position.
         outputs: tx.outputs
           .filter((o) => !o.collateral)
+          .sort((a, b) => a.output_index - b.output_index)
           .map((o): TxOutputOnChain => {
             if (o.consumed_by_tx === undefined) {
               throw new ChainUnavailable('the chain API does not say which transaction spent an output');

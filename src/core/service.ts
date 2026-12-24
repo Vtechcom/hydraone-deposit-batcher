@@ -29,7 +29,7 @@ import { refundAddress } from './engine/players.ts';
 import { tick, type Seen } from './engine/tick.ts';
 import { HeadUnavailable, type HeadApi, type HeadEvent } from './head/api.ts';
 import type { Signer } from './keys.ts';
-import { C, isSpendableFunds, minAda, msToSlot, parseRef, refOf, slotToMs, type Utxo } from './ledger.ts';
+import { C, isSpendableFunds, minAda, msToSlot, parseRef, refOf, slotToMs, txIdOf, type Utxo } from './ledger.ts';
 import { BATCH_SIZE, MIN_DEPOSIT, MIN_WITHDRAWAL, REFUND_AFTER_MS, WINDOW_MS } from './select.ts';
 import { publicTransfer, type Store, type TransferRow } from './store.ts';
 import { NotEnoughFunds, TxTooLarge } from './tx/build.ts';
@@ -53,6 +53,7 @@ export interface ServiceDeps {
   intervalMs?: number;
 }
 
+const STOP_MS = 25_000;
 /** How long a player has to sign. */
 const DEPOSIT_SIGN_SLOTS = 900;
 const SIGN_SLOTS = 600;
@@ -114,7 +115,8 @@ export class Service implements BatcherCore {
         decommitFinalizedAt: 0,
         refused: new Map(),
       },
-      broken: new Set(),
+      broken: new Map(),
+      stopping: false,
       claims: new Map(),
       resent: new Map(),
       warnings: new Map(),
@@ -124,17 +126,24 @@ export class Service implements BatcherCore {
   // ---- lifecycle -------------------------------------------------------------------------
 
   async start(): Promise<void> {
+    this.engine.stopping = false;
     this.engine.head.start((event) => this.onHeadEvent(event));
     this.#active = this.engine.store.lease(this.engine.holder, LEASE_MS);
     this.#running = true;
     this.#loop = this.#run();
   }
 
+  /** Within 30 seconds (spec §6.1): what a pass had not finished, the next start does. */
   async stop(): Promise<void> {
     this.#running = false;
+    this.engine.stopping = true;
     this.#wake?.();
-    await this.#loop;
-    await this.#pass;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all([this.#loop, this.#pass]),
+      new Promise<void>((resolve) => (timer = setTimeout(resolve, STOP_MS))),
+    ]);
+    clearTimeout(timer);
     this.engine.head.stop();
     this.engine.store.release(this.engine.holder);
     this.#active = false;
@@ -147,7 +156,7 @@ export class Service implements BatcherCore {
   async #run(): Promise<void> {
     // The lease is renewed also while a long pass waits for the provider.
     const renew = setInterval(() => {
-      if (this.#active) this.engine.store.lease(this.engine.holder, LEASE_MS);
+      if (this.#active && !this.engine.stopping) this.engine.store.lease(this.engine.holder, LEASE_MS);
     }, LEASE_MS / 3);
     while (this.#running) {
       await this.pass();
@@ -519,6 +528,8 @@ export class Service implements BatcherCore {
       // No answer: the loop looks at the chain and sends the same bytes again.
       if (error instanceof ChainUnavailable) return;
       if (!(error instanceof SubmitRejected)) throw error;
+      // Refused also when it is already in a block, sent by another way.
+      if (await this.engine.chain.transaction(txIdOf(signed)).catch(() => null)) return;
       this.engine.log('warn', 'chain-refused', { reason: error.message.slice(0, 300) });
       undo();
       throw refused();

@@ -158,7 +158,13 @@ export function createHeadClient(options: HeadOptions): HeadApi {
 
   function connect(): void {
     if (!running) return;
-    const current = new WebSocket(socketUrl);
+    let current: WebSocket;
+    try {
+      current = new WebSocket(socketUrl);
+    } catch {
+      // The error would quote the address and its token.
+      throw new HeadUnavailable('the address of the head cannot be used for a WebSocket');
+    }
     socket = current;
     current.onmessage = (event: MessageEvent) => {
       if (socket !== current) return;

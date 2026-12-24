@@ -3,14 +3,14 @@
 
 import type { WithdrawOrder } from '../../ports.ts';
 import { readOrder } from '../contract.ts';
-import { ScriptFailed } from '../evaluate.ts';
 import { msToSlot, refOf, type Utxo } from '../ledger.ts';
 import { selectWithdrawals, WINDOW_MS, type WithdrawalRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
-import { TxTooLarge } from '../tx/build.ts';
 import { buildHeadWithdraw, buildL1Withdraw, type OrderUtxo } from '../tx/batch.ts';
 import { headBusy } from './deposits.ts';
 import {
+  brokenOrders,
+  buildWhatFits,
   close,
   feeWallet,
   holdsLease,
@@ -100,7 +100,9 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
     job.data.blocked = true;
     job.data.accepted = false;
     engine.store.saveJob(job);
-  } else if (refusal !== undefined && !/AlreadyInFlight/.test(refusal) && !job.data.accepted) {
+  } else if (refusal !== undefined && !/AlreadyInFlight/.test(refusal) && left === (job.data.orders?.length ?? 0)) {
+    // Refused with every order still there: it will never apply. With the orders gone,
+    // the refusal is of a copy of a request that was taken.
     return released(engine, job, present);
   }
 
@@ -139,42 +141,8 @@ export async function followWithdrawals(engine: Engine, world: World): Promise<v
 const rules = (engine: Engine, world: World, excluded: Set<string>): WithdrawalRules => ({
   batcher: engine.batcher.keyHash,
   coinsPerUtxoByte: world.params.coinsPerUtxoByte,
-  excluded: new Set([...excluded, ...engine.broken]),
+  excluded: new Set([...excluded, ...brokenOrders(engine)]),
 });
-
-/** Takes as many orders as fit, and leaves out any the contract refuses on its own. */
-function buildWhatFits<T>(
-  engine: Engine,
-  orders: OrderUtxo<WithdrawOrder>[],
-  attempt: (list: OrderUtxo<WithdrawOrder>[]) => T,
-): { tx: T; used: OrderUtxo<WithdrawOrder>[] } | null {
-  let list = orders;
-  while (list.length) {
-    try {
-      return { tx: attempt(list), used: list };
-    } catch (error) {
-      if (error instanceof TxTooLarge && list.length > 1) {
-        list = list.slice(0, -1);
-        continue;
-      }
-      if (!(error instanceof ScriptFailed)) throw error;
-      const good = list.filter((o) => {
-        try {
-          attempt([o]);
-          return true;
-        } catch (alone) {
-          if (!(alone instanceof ScriptFailed)) throw alone;
-          engine.broken.add(refOf(o.utxo));
-          engine.log('error', 'order-breaks-batch', { ref: refOf(o.utxo), reason: alone.message.slice(0, 300) });
-          return false;
-        }
-      });
-      if (good.length === list.length) throw error;
-      list = good;
-    }
-  }
-  return null;
-}
 
 export async function startHeadWithdrawal(engine: Engine, world: World): Promise<void> {
   const { head, snapshot } = world;
@@ -205,7 +173,7 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   warn(engine, 'head-collateral', null);
 
   const params = await engine.head.params();
-  const built = buildWhatFits(engine, chosen, (orders) =>
+  const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildHeadWithdraw({ script: engine.script, params, batcher: engine.batcher.keyHash, orders, collateral }),
   );
   if (!built || !holdsLease(engine)) return;
@@ -240,7 +208,7 @@ export async function startL1Withdrawal(engine: Engine, world: World, referenceS
   const wallet = feeWallet(engine, world);
   if (!wallet.funds.length) return;
   const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + L1_VALID_SLOTS;
-  const built = buildWhatFits(engine, chosen, (orders) =>
+  const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildL1Withdraw({ referenceScript, params: world.params, wallet, orders, validTo }),
   );
   if (!built || !holdsLease(engine)) return;

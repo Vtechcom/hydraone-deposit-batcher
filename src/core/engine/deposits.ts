@@ -5,14 +5,14 @@ import type { DepositOrder } from '../../ports.ts';
 import { enterpriseAddress } from '../address.ts';
 import type { TxOnChain } from '../chain/api.ts';
 import { readHydraDeposit, readOrder, type Commit } from '../contract.ts';
-import { ScriptFailed } from '../evaluate.ts';
 import { msToSlot, parseRef, refOf, slotToMs, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE, selectDeposits, type DepositRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
-import { TxTooLarge } from '../tx/build.ts';
-import { buildBatchDeposit, FEE_REFUND_LABEL, type BuiltBatchDeposit, type OrderUtxo } from '../tx/batch.ts';
+import { buildBatchDeposit, FEE_REFUND_LABEL, type OrderUtxo } from '../tx/batch.ts';
 import { buildFeeRefund, buildRecovery, type FeeRefund } from '../tx/recover.ts';
 import {
+  brokenOrders,
+  buildWhatFits,
   close,
   depositTiming,
   EXPIRY_MARGIN_SLOTS,
@@ -148,8 +148,12 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
         engine.store.saveJob(job);
         settleOrders(engine, job, 'batched');
       });
-    } else if (result.state === 'expired') {
-      close(engine, job, 'failed');
+    } else if (result.state === 'expired' || !job.cbor) {
+      // Also a rebuilt batch that was rolled back: there are no bytes to send again.
+      engine.store.atomic(() => {
+        settleOrders(engine, job, 'waiting');
+        close(engine, job, 'failed');
+      });
     }
     return;
   }
@@ -256,43 +260,6 @@ const jobOrder = (o: OrderUtxo<DepositOrder>): JobOrder => ({
   fee: String(o.order.fee),
 });
 
-/**
- * Builds from as many of the orders as fit. An order the contract refuses is found by
- * trying them one by one, and left out: one broken order must not block the rest.
- */
-function buildWhatFits(
-  engine: Engine,
-  orders: OrderUtxo<DepositOrder>[],
-  attempt: (list: OrderUtxo<DepositOrder>[]) => BuiltBatchDeposit,
-): { tx: BuiltBatchDeposit; used: OrderUtxo<DepositOrder>[] } | null {
-  let list = orders;
-  while (list.length) {
-    try {
-      return { tx: attempt(list), used: list };
-    } catch (error) {
-      if (error instanceof TxTooLarge && list.length > 1) {
-        list = list.slice(0, -1);
-        continue;
-      }
-      if (!(error instanceof ScriptFailed)) throw error;
-      const good = list.filter((o) => {
-        try {
-          attempt([o]);
-          return true;
-        } catch (alone) {
-          if (!(alone instanceof ScriptFailed)) throw alone;
-          engine.broken.add(refOf(o.utxo));
-          engine.log('error', 'order-breaks-batch', { ref: refOf(o.utxo), reason: alone.message.slice(0, 300) });
-          return false;
-        }
-      });
-      if (good.length === list.length) throw error;
-      list = good;
-    }
-  }
-  return null;
-}
-
 export async function startDepositBatch(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
   const { head, params } = world;
   if (head.status !== 'Open' || !head.synced || !head.headId || !laneFree(engine)) return;
@@ -311,14 +278,16 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     headId: head.headId,
     fee: engine.settings.depositFee,
     now: engine.now(),
-    excluded: new Set([...busy, ...engine.broken]),
+    excluded: new Set([...busy, ...brokenOrders(engine)]),
   };
   const atScript = world.script.map((utxo) => ({ utxo, order: readOrder(utxo.datum) }));
   const deposits = atScript.filter((o): o is OrderUtxo<DepositOrder> => o.order?.kind === 'deposit');
   // A deposit of a stranger can name the reference of a player's order. The node would
   // then refuse the whole batch, so that order waits for its owner to take it back.
   const listed = new Set(world.snapshot.map(refOf));
-  const claimed = deposits.map((o) => refOf(o.utxo)).filter((ref) => listed.has(ref) || world.claimed!.has(ref));
+  const claimed = deposits
+    .map((o) => refOf(o.utxo))
+    .filter((ref) => !busy.has(ref) && (listed.has(ref) || world.claimed!.has(ref)));
   warn(
     engine,
     'claimed-orders',
@@ -347,7 +316,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
   const deadline =
     slotToMs(validTo) + Math.max(engine.script.minLockMs, head.depositActivationMs! + 2 * head.depositPeriodMs!);
   const wallet = feeWallet(engine, world);
-  const built = buildWhatFits(engine, orders, (list) =>
+  const built = buildWhatFits(engine, orders, (list: OrderUtxo<DepositOrder>[]) =>
     buildBatchDeposit({
       script: engine.script,
       referenceScript,
@@ -377,7 +346,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
  * For an empty database: the batches this wallet sent that are still on their way, and the
  * fees owed for deposits somebody else recovered.
  */
-export async function rebuild(engine: Engine, headId: string): Promise<void> {
+export async function rebuild(engine: Engine): Promise<void> {
   const history = await engine.chain.addressTransactions(engine.batcher.address, HISTORY_LIMIT);
   for (const txId of history) {
     holdsLease(engine);
@@ -387,7 +356,7 @@ export async function rebuild(engine: Engine, headId: string): Promise<void> {
     if (!tx || !output || output.address !== hydraAddress(engine)) continue;
     if (!tx.inputs.some((i) => i.address === engine.batcher.address)) continue;
     const deposit = readHydraDeposit(output.datum);
-    if (!deposit || deposit.headId !== headId) continue;
+    if (!deposit) continue;
 
     const consumer = output.consumedBy ? await engine.chain.transaction(output.consumedBy) : null;
     if (output.consumedBy && (!consumer || !isRecovery(consumer, deposit.commits))) continue;

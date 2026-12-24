@@ -48,6 +48,7 @@ export function discover(engine: Engine, world: World): void {
     } else if (!known) {
       // An order the fanout carried to L1 has a new reference.
       const listed = new Set(world.script.map(refOf));
+      const held = new Set(world.snapshot?.map(refOf));
       const moved = engine.store
         .transfersByStatus('waiting', 'batched')
         .find(
@@ -55,7 +56,8 @@ export function discover(engine: Engine, world: World): void {
             t.kind === 'withdrawal' &&
             t.address === order.recipient &&
             t.amount === utxo.lovelace &&
-            !listed.has(t.ref),
+            !listed.has(t.ref) &&
+            !held.has(t.ref),
         );
       if (moved) engine.store.moveTransfer(moved.ref, refOf(utxo));
       else add(utxo, 'withdrawal', order.recipient, order.owner, 0n);

@@ -6,9 +6,11 @@ import { ChainUnavailable, SubmitRejected, type ChainApi, type TxOnChain } from 
 import type { BatcherScript } from '../contract.ts';
 import type { HeadApi, HeadState } from '../head/api.ts';
 import type { Signer } from '../keys.ts';
+import { ScriptFailed } from '../evaluate.ts';
 import { C, isSpendableFunds, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE } from '../select.ts';
 import type { Job, Store } from '../store.ts';
+import { TxTooLarge } from '../tx/build.ts';
 import { refundOutputs } from '../tx/recover.ts';
 import type { FeeWallet } from '../tx/batch.ts';
 
@@ -49,8 +51,10 @@ export interface Engine {
   log: Log;
   holder: string;
   events: HeadEvents;
-  /** Orders that made a batch fail; left out until the process restarts. */
-  broken: Set<string>;
+  /** Orders that made a batch fail, and until when they are left out. */
+  broken: Map<string, number>;
+  /** Set while the process stops: nothing more is sent. */
+  stopping: boolean;
   /** What each pending deposit of others names, by its transaction id. */
   claims: Map<string, string[]>;
   /** When an unconfirmed player transaction was last sent again. */
@@ -144,7 +148,56 @@ export function reservedLovelace(engine: Engine, params: ProtocolParams): bigint
 export const spendableLovelace = (world: World): bigint =>
   world.wallet.filter(isSpendableFunds).reduce((s, u) => s + u.lovelace, 0n);
 
-export const holdsLease = (engine: Engine): boolean => engine.store.lease(engine.holder, LEASE_MS);
+export const holdsLease = (engine: Engine): boolean =>
+  !engine.stopping && engine.store.lease(engine.holder, LEASE_MS);
+
+/** A broken order is tried again later: the cause may have been something else. */
+const BROKEN_MS = 10 * 60 * 1000;
+
+export const brokenOrders = (engine: Engine): string[] =>
+  [...engine.broken].filter(([, until]) => until > engine.now()).map(([ref]) => ref);
+
+/**
+ * Takes as many orders as fit the ledger's limits. If the contract refuses the batch, the
+ * orders are tried one by one and those that fail alone are left out, so that one broken
+ * order does not block the rest. If all fail, the fault is elsewhere and nothing is marked.
+ */
+export function buildWhatFits<O extends { utxo: Utxo }, T>(
+  engine: Engine,
+  orders: O[],
+  attempt: (list: O[]) => T,
+): { tx: T; used: O[] } | null {
+  let list = orders;
+  while (list.length) {
+    try {
+      return { tx: attempt(list), used: list };
+    } catch (error) {
+      if (error instanceof TxTooLarge && list.length > 1) {
+        list = list.slice(0, -1);
+        continue;
+      }
+      if (!(error instanceof ScriptFailed)) throw error;
+      const failed: { ref: string; reason: string }[] = [];
+      const good = list.filter((o) => {
+        try {
+          attempt([o]);
+          return true;
+        } catch (alone) {
+          if (!(alone instanceof ScriptFailed)) throw alone;
+          failed.push({ ref: refOf(o.utxo), reason: alone.message.slice(0, 300) });
+          return false;
+        }
+      });
+      if (!failed.length || (!good.length && list.length > 1)) throw error;
+      for (const f of failed) {
+        engine.broken.set(f.ref, engine.now() + BROKEN_MS);
+        engine.log('error', 'order-breaks-batch', f);
+      }
+      list = good;
+    }
+  }
+  return null;
+}
 
 /** Sends a stored batch transaction again or for the first time. Never anything else. */
 export async function send(engine: Engine, job: Job): Promise<void> {

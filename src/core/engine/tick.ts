@@ -160,23 +160,27 @@ export async function tick(engine: Engine): Promise<Seen | null> {
   if (!holdsLease(engine)) return null;
   try {
     const world = await readWorld(engine);
+    // Each part on its own: a failing deposit must not hold back withdrawals or refunds.
     // An empty database learns what is in flight before it starts anything.
-    if (engine.store.meta('rebuilt_at') === null && world.head.headId) await rebuild(engine, world.head.headId);
+    if (engine.store.meta('rebuilt_at') === null) await attempt(engine, 'rebuild', () => rebuild(engine));
     const ready = engine.store.meta('rebuilt_at') !== null;
     survey(engine, world);
-    const reference = await referenceScript(engine, world);
+    let reference: Utxo | null = null;
+    await attempt(engine, 'reference-publish', async () => {
+      reference = await referenceScript(engine, world);
+    });
 
-    discover(engine, world);
-    await followDeposits(engine, world);
-    await followWithdrawals(engine, world);
-    await followPlayers(engine, world);
+    await attempt(engine, 'discover', async () => discover(engine, world));
+    await attempt(engine, 'follow-deposits', () => followDeposits(engine, world));
+    await attempt(engine, 'follow-withdrawals', () => followWithdrawals(engine, world));
+    await attempt(engine, 'follow-players', () => followPlayers(engine, world));
     if (ready) {
-      await giveFeesBack(engine, world);
-      // A failure to start one kind of work must not hold back the other.
+      await attempt(engine, 'fee-refunds', () => giveFeesBack(engine, world));
       await attempt(engine, 'withdraw-head', () => startHeadWithdrawal(engine, world));
-      if (reference) {
-        await attempt(engine, 'withdraw-l1', () => startL1Withdrawal(engine, world, reference));
-        await attempt(engine, 'deposit', () => startDepositBatch(engine, world, reference));
+      const found = reference as Utxo | null;
+      if (found) {
+        await attempt(engine, 'withdraw-l1', () => startL1Withdrawal(engine, world, found));
+        await attempt(engine, 'deposit', () => startDepositBatch(engine, world, found));
       }
     }
     engine.store.prune();
@@ -197,9 +201,8 @@ export async function tick(engine: Engine): Promise<Seen | null> {
 async function attempt(engine: Engine, what: string, work: () => Promise<void>): Promise<void> {
   try {
     await work();
-    warn(engine, `start-${what}`, null);
+    warn(engine, what, null);
   } catch (error) {
-    if (error instanceof ChainUnavailable || error instanceof HeadUnavailable) throw error;
-    warn(engine, `start-${what}`, (error as Error).message.slice(0, 300));
+    warn(engine, what, (error as Error).message.slice(0, 300));
   }
 }

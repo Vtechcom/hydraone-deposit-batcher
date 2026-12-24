@@ -5,6 +5,9 @@
   "description": "Moves players' ADA between Cardano and a Hydra head, many players at a time",
   "license": "Apache-2.0",
   "type": "module",
+  "bin": {
+    "batcher": "./dist/core/cli.js"
+  },
   "engines": {
     "node": ">=24"
   },
