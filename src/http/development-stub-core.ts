@@ -6,7 +6,7 @@ import type { Config } from '../config.ts';
 import { BatcherError, type BatcherCore, type GameGate } from '../ports.ts';
 
 export function createDevelopmentStubCore(
-  config: Pick<Config, 'production' | 'operatorKeyHash' | 'depositFeeLovelace'>,
+  config: Pick<Config, 'production' | 'operatorKeyHash' | 'depositFeeLovelace' | 'maxDeposit'>,
   gate: GameGate,
 ): BatcherCore {
   if (config.production) {
@@ -34,7 +34,7 @@ export function createDevelopmentStubCore(
       operator: config.operatorKeyHash,
       depositFee: config.depositFeeLovelace,
       minDeposit: 3_000_000n,
-      maxDeposit: 1_000_000_000n,
+      maxDeposit: config.maxDeposit,
       minWithdrawal: 1_500_000n,
       depositWaitSeconds: 0,
       withdrawalWaitSeconds: 0,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig, redactor } from '../src/config.ts';
+import { loadConfig, redactor, startNotices } from '../src/config.ts';
 
 const VALID = {
   CARDANO_NETWORK: 'preprod',
@@ -94,6 +94,53 @@ describe('configuration', () => {
     expect(missing).not.toContain('/run/secrets');
     expect(problemOf(env, { '/run/secrets/key': '\n' })).toContain('BATCHER_SIGNING_KEY_FILE points at an empty file');
     expect(problemOf({ ...VALID, L1_API_KEY_FILE: '/x' })).toContain('L1_API_KEY and L1_API_KEY_FILE are both set');
+  });
+
+  it('has the limits of the core by default, the pause level following the fee', () => {
+    expect(loadConfig(VALID)).toMatchObject({
+      maxDeposit: 500_000_000n,
+      pauseBelow: 40_000_000n,
+      warnBelow: 60_000_000n,
+      withdrawalsPerDay: 10,
+      scriptReference: null,
+    });
+    expect(loadConfig({ ...VALID, DEPOSIT_FEE_LOVELACE: '2000000' })).toMatchObject({
+      pauseBelow: 50_000_000n,
+      warnBelow: 75_000_000n,
+    });
+    const set = {
+      MAX_DEPOSIT_LOVELACE: '100000000',
+      PAUSE_BELOW_LOVELACE: '20000000',
+      WITHDRAWALS_PER_DAY: '3',
+      SCRIPT_REFERENCE: `${'ab'.repeat(32)}#0`,
+    };
+    expect(loadConfig({ ...VALID, ...set })).toMatchObject({
+      maxDeposit: 100_000_000n,
+      pauseBelow: 20_000_000n,
+      warnBelow: 30_000_000n,
+      withdrawalsPerDay: 3,
+      scriptReference: set.SCRIPT_REFERENCE,
+    });
+    const wrong = {
+      MAX_DEPOSIT_LOVELACE: '2999999',
+      PAUSE_BELOW_LOVELACE: '-1',
+      WARN_BELOW_LOVELACE: '1.5',
+      WITHDRAWALS_PER_DAY: '0',
+      SCRIPT_REFERENCE: 'ab#0',
+    };
+    const message = problemOf({ ...VALID, ...wrong });
+    for (const name of Object.keys(wrong)) expect(message).toContain(name);
+  });
+
+  it('says by name which connection has no TLS to another machine', () => {
+    const notices = (changes: Record<string, string>) => startNotices(loadConfig({ ...VALID, ...changes }));
+    expect(notices({})).toEqual([]);
+    expect(notices({ HYDRA_NODE_URL: 'ws://127.0.0.1:4001', L1_API_URL: 'http://localhost:3100' })).toEqual([]);
+    const plain = notices({ HYDRA_NODE_URL: 'ws://hydra-node:4001', L1_API_URL: 'http://127.example.com/api' });
+    expect(plain).toHaveLength(2);
+    expect(plain[0]).toMatch(/^HYDRA_NODE_URL has no TLS/);
+    expect(plain[1]).toMatch(/^L1_API_URL has no TLS/);
+    expect(plain.join()).not.toMatch(/hydra-node|127\.example/);
   });
 
   it('keeps secrets out of logged text', () => {

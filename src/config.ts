@@ -2,6 +2,7 @@
 // setting stops the process with its name. A value never appears in an error.
 
 import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 
 export interface Config {
   port: number;
@@ -13,6 +14,16 @@ export interface Config {
   batcherSigningKey: string;
   operatorKeyHash: string;
   depositFeeLovelace: bigint;
+  /** The largest deposit. */
+  maxDeposit: bigint;
+  /** Below this much in the fee wallet no new deposit is taken. */
+  pauseBelow: bigint;
+  /** Below this much the operator is warned. */
+  warnBelow: bigint;
+  /** Withdrawals of one owner in 24 hours. */
+  withdrawalsPerDay: number;
+  /** `txHash#index` of the reference script; null lets the core find or publish its own. */
+  scriptReference: string | null;
   /** Set when this batcher is connected to HydraOne: admin API and per-game deposits. */
   controlPlane: { keyId: string; secret: string } | null;
   webhook: { url: string; keyId: string; secret: string } | null;
@@ -107,6 +118,15 @@ export function loadConfig(
     return fallback;
   };
 
+  const lovelace = (name: string, fallback: bigint, min = 0n): bigint => {
+    const value = optional(name);
+    if (value === undefined) return fallback;
+    const amount = /^(0|[1-9]\d{0,17})$/.test(value) ? BigInt(value) : -1n;
+    if (amount >= min) return amount;
+    problems.push(`${name} must be a whole number of lovelace, at least ${min}`);
+    return fallback;
+  };
+
   const network = required('CARDANO_NETWORK');
   if (network && network !== 'preprod') problems.push('CARDANO_NETWORK must be preprod');
 
@@ -135,6 +155,18 @@ export function loadConfig(
     'a whole number of lovelace',
   );
 
+  // The defaults of the core (spec §6). The level that pauses covers 10 ADA and the fees of a
+  // full batch of 20, which may all have to be given back.
+  const depositFeeLovelace = /^\d+$/.test(fee) ? BigInt(fee) : 0n;
+  const pauseBelow = lovelace('PAUSE_BELOW_LOVELACE', 10_000_000n + 20n * depositFeeLovelace);
+  const warnBelow = lovelace('WARN_BELOW_LOVELACE', (pauseBelow * 3n) / 2n);
+  const reference = matching(
+    'SCRIPT_REFERENCE',
+    optional('SCRIPT_REFERENCE') ?? '',
+    /^[0-9a-f]{64}#(0|[1-9]\d{0,4})$/,
+    'txHash#index',
+  );
+
   /** A group of settings is either absent or complete. */
   const group = <T>(names: string[], build: () => T): T | null =>
     names.some((name) => optional(name) ?? optional(`${name}_FILE`)) ? build() : null;
@@ -157,7 +189,7 @@ export function loadConfig(
     // Events name players and amounts: over plain HTTP only to this machine.
     if (URL.canParse(target)) {
       const { protocol, hostname } = new URL(target);
-      if (protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(hostname)) {
+      if (protocol === 'http:' && !isLoopback(hostname)) {
         problems.push('HYDRAONE_WEBHOOK_URL must use https://');
       }
     }
@@ -180,7 +212,12 @@ export function loadConfig(
     l1,
     batcherSigningKey,
     operatorKeyHash,
-    depositFeeLovelace: /^\d+$/.test(fee) ? BigInt(fee) : 0n,
+    depositFeeLovelace,
+    maxDeposit: lovelace('MAX_DEPOSIT_LOVELACE', 500_000_000n, 3_000_000n),
+    pauseBelow,
+    warnBelow,
+    withdrawalsPerDay: integer('WITHDRAWALS_PER_DAY', 10, 1, 100_000),
+    scriptReference: reference || null,
     controlPlane,
     webhook,
     trustedProxyHeader: proxyHeader,
@@ -192,6 +229,27 @@ export function loadConfig(
 
   if (problems.length > 0) throw new ConfigError(problems);
   return config;
+}
+
+/** `hostname` as `URL` gives it. */
+const isLoopback = (hostname: string) =>
+  hostname === 'localhost' || hostname === '[::1]' || (isIP(hostname) === 4 && hostname.startsWith('127.'));
+
+/** What is allowed but should be known, said once at start. Variable names only. */
+export function startNotices(config: Config): string[] {
+  const urls = [
+    ['HYDRA_NODE_URL', config.hydra.url],
+    ['L1_API_URL', config.l1.url],
+  ] as const;
+  return urls
+    .filter(([, value]) => {
+      const { protocol, hostname } = new URL(value);
+      return (protocol === 'ws:' || protocol === 'http:') && !isLoopback(hostname);
+    })
+    .map(
+      ([name]) =>
+        `${name} has no TLS: its key and traffic cross the network in the clear. Use it only on a network you trust, such as one Docker network.`,
+    );
 }
 
 /** Removes the secrets of the configuration from a text that goes to the log. */
