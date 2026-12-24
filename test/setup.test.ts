@@ -2,52 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import { loadBatcherScript } from '../src/core/contract.ts';
 import { collectFees } from '../src/core/cli.ts';
-import { readCoreConfig } from '../src/core/settings.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
 import { feesDatum } from '../src/core/contract.ts';
 import { FakeChain } from './fake.ts';
 import { ada, batcher, blueprint, contractParams, operator, script, signer } from './support.ts';
-
-const env = {
-  CARDANO_NETWORK: 'preprod',
-  HYDRA_NODE_URL: 'wss://node.example',
-  HYDRA_NODE_TOKEN: 'token',
-  L1_API_URL: 'https://l1.example/api/v0',
-  L1_API_KEY: 'key',
-  BATCHER_SIGNING_KEY: '11'.repeat(32),
-  OPERATOR_KEY_HASH: operator.keyHash,
-};
-
-describe('settings', () => {
-  it('derive the thresholds of the fee wallet from the fee and the batch size', () => {
-    expect(readCoreConfig(env)).toMatchObject({ pauseBelow: ada(40), warnBelow: ada(60), maxDeposit: ada(500) });
-    expect(readCoreConfig({ ...env, DEPOSIT_FEE_LOVELACE: '2000000' })).toMatchObject({ pauseBelow: ada(50) });
-    expect(readCoreConfig({ ...env, PAUSE_BELOW_LOVELACE: '20000000' }).warnBelow).toBe(ada(30));
-  });
-
-  it('name the variable that is wrong, and never its value', () => {
-    for (const name of Object.keys(env)) {
-      expect(() => readCoreConfig({ ...env, [name]: '' })).toThrow(name);
-    }
-    expect(() => readCoreConfig({ ...env, CARDANO_NETWORK: 'mainnet' })).toThrow('CARDANO_NETWORK');
-    const secret = 'ed25519_sk1notreallyakey';
-    const message = (() => {
-      try {
-        readCoreConfig({ ...env, BATCHER_SIGNING_KEY: secret });
-        return '';
-      } catch (error) {
-        return (error as Error).message;
-      }
-    })();
-    expect(message).toContain('BATCHER_SIGNING_KEY');
-    expect(message).not.toContain('notreally');
-  });
-
-  it('refuse the batcher key as operator: that key stays off the server', () => {
-    const own = readCoreConfig(env).batcher.keyHash;
-    expect(() => readCoreConfig({ ...env, OPERATOR_KEY_HASH: own })).toThrow('operator key');
-  });
-});
 
 describe('the compiled validator', () => {
   it('is applied only when its parameters are the three known ones, and match the file', () => {

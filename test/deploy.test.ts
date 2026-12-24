@@ -1,4 +1,4 @@
-// Builds the image and runs it with compose, with the development stub as the core. It needs
+// Builds the image and runs it with compose, the node and the chain API unreachable. It needs
 // Docker and takes a while, so it runs only with `pnpm test:docker`. It uses its own project name
 // and port, and removes only what it made.
 
@@ -17,8 +17,6 @@ const env = {
   HOME: process.env['HOME'],
   DOCKER_HOST: process.env['DOCKER_HOST'],
   BATCHER_PORT: String(port),
-  // The stub refuses to start in production.
-  NODE_ENV: 'development',
   CARDANO_NETWORK: 'preprod',
   HYDRA_NODE_URL: 'ws://node.invalid:4001',
   HYDRA_NODE_TOKEN: 'test-node-token',
@@ -56,40 +54,51 @@ describe.runIf(process.env['DOCKER_TEST'])('the image under compose', () => {
     await compose(['down', '--volumes', '--rmi', 'local']);
   }, 120_000);
 
+  const secrets = [
+    env.HYDRA_NODE_TOKEN,
+    env.L1_API_KEY,
+    env.BATCHER_SIGNING_KEY,
+    env.CONTROL_PLANE_SECRET,
+    env.HYDRAONE_WEBHOOK_SECRET,
+  ];
+
   it('answers, healthy, as the node user with a writable volume', async () => {
     expect(await inspect('{{.State.Health.Status}}')).toBe('healthy');
     const health = await fetch(`http://127.0.0.1:${port}/healthz`);
-    expect(await health.json()).toEqual({ status: 'ok', active: true });
+    const body = (await health.json()) as { status: string; active: unknown };
+    expect(body.status).toBe('ok');
+    expect(typeof body.active).toBe('boolean');
+    // The real core: it knows no head, and says so.
     const info = await fetch(`http://127.0.0.1:${port}/v1/info`);
-    expect(await info.json()).toMatchObject({
-      headId: 'development-stub',
-      depositFee: '1500000',
-      maxDeposit: '100000000',
-    });
-    const logs = (await compose(['logs', 'batcher'])).stdout;
-    expect(logs).toContain('HYDRA_NODE_URL has no TLS');
-    expect(logs).not.toContain('node.invalid');
+    expect(info.status).toBe(503);
+    expect(await info.json()).toMatchObject({ error: { code: 'UNAVAILABLE' } });
     expect((await compose(['exec', '-T', 'batcher', 'sh', '-c', 'id -un && ls /data'])).stdout).toMatch(
-      /^node\n[\s\S]*games\.db[\s\S]*webhook\.db/,
+      /^node\n[\s\S]*batcher\.db[\s\S]*games\.db[\s\S]*webhook\.db/,
     );
   });
 
-  it('stops well within 30 seconds on SIGTERM, by itself', async () => {
+  it('stops well within 30 seconds on SIGTERM, by itself, and logs no secret', async () => {
     const started = Date.now();
     await compose(['stop', 'batcher']);
-    expect(Date.now() - started).toBeLessThan(15_000);
+    expect(Date.now() - started).toBeLessThan(20_000);
     // 137 would mean it was killed.
     expect(await inspect('{{.State.ExitCode}}')).toBe('0');
+    const logs = (await compose(['logs', 'batcher'])).stdout;
+    expect(logs).toContain('HYDRA_NODE_URL has no TLS');
+    // The core said it cannot reach the chain.
+    expect(logs).toContain('the chain API failed');
+    for (const secret of [...secrets, 'node.invalid', 'l1.invalid', 'portal.invalid']) {
+      expect(logs).not.toContain(secret);
+    }
   }, 60_000);
 
-  it('does not start in production with the stub, and says why without a secret', async () => {
-    const refused = await compose(['run', '--rm', '--no-deps', 'batcher'], { NODE_ENV: 'production' }).catch(
-      (error: { code: number; stderr: string; stdout: string }) => error,
-    );
+  it('does not start with a wrong setting, and says which without its value', async () => {
+    const refused = await compose(['run', '--rm', '--no-deps', 'batcher'], {
+      BATCHER_SIGNING_KEY: 'not-a-key-secret-value',
+    }).catch((error: { code: number; stderr: string; stdout: string }) => error);
     const output = `${refused.stdout}${refused.stderr}`;
-    expect(output).toContain('does not start with NODE_ENV=production');
-    expect(output).not.toContain(env.HYDRA_NODE_TOKEN);
-    expect(output).not.toContain(env.BATCHER_SIGNING_KEY);
+    expect(output).toContain('BATCHER_SIGNING_KEY is not a signing key');
+    for (const secret of [...secrets, 'not-a-key-secret-value']) expect(output).not.toContain(secret);
   }, 60_000);
 
   it('is not deployed with a required variable missing', async () => {

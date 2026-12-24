@@ -8,7 +8,7 @@ export interface BlockfrostOptions {
   /** The base the paths are appended to, `…/api/v0` included where the provider has it. */
   url: string;
   key: string;
-  requestsPerSecond?: number;
+  requestsPerSecond: number;
   attempts?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -41,7 +41,7 @@ const toUtxo = (o: Output, txHash: string, index: number): Utxo => ({
 
 export function createBlockfrost(options: BlockfrostOptions): ChainApi {
   const base = options.url.replace(/\/+$/, '');
-  const spacing = 1000 / (options.requestsPerSecond ?? 4);
+  const spacing = 1000 / options.requestsPerSecond;
   const attempts = options.attempts ?? 5;
   const timeout = options.timeoutMs ?? 20_000;
   const request = options.fetch ?? fetch;

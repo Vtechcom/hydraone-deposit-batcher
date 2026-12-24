@@ -1,7 +1,7 @@
 // Shared fixtures: the compiled validator, preprod's parameters, wallets and UTxOs.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 
 import type { DepositOrder, WithdrawOrder } from '../src/ports.ts';
 import {
@@ -19,13 +19,8 @@ import type { FeeWallet } from '../src/core/tx/batch.ts';
 
 const read = (name: string): unknown => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
 
-// The repository's contract once it has its parameters file; until the contract branch is
-// merged, the copy of its commit 46e7879 in fixtures/.
-const merged = existsSync(new URL('../contracts/preprod.json', import.meta.url));
-export const blueprint = (merged ? read('../../contracts/plutus.json') : read('plutus.json')) as Blueprint;
-export const contractParams = (
-  merged ? read('../../contracts/preprod.json') : read('contract-params.json')
-) as ContractParams;
+export const blueprint = read('../../contracts/plutus.json') as Blueprint;
+export const contractParams = read('../../contracts/preprod.json') as ContractParams;
 export const params = read('preprod-params.json') as ProtocolParams;
 export const b0 = read('preprod-b0-transactions.json') as {
   scripts: Record<string, string>;

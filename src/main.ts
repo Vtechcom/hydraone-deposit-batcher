@@ -2,11 +2,10 @@
 
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ConfigError, loadConfig, redactor, startNotices, type Config } from './config.ts';
+import { ConfigError, coreConfig, loadConfig, redactor, startNotices } from './config.ts';
+import { createBatcherCore } from './core/index.ts';
 import { createGameGate, openGameRegistry } from './games/registry.ts';
-import { createDevelopmentStubCore } from './http/development-stub-core.ts';
 import { createApiServer } from './http/server.ts';
-import type { BatcherCore, GameGate } from './ports.ts';
 import { openDeliveryFailures } from './webhook/failures.ts';
 import { createWebhookSender } from './webhook/sender.ts';
 
@@ -14,13 +13,6 @@ import { createWebhookSender } from './webhook/sender.ts';
 const SHUTDOWN_MS = 25_000;
 /** How long requests under way may take once no new ones are accepted. */
 const DRAIN_MS = 10_000;
-
-/** The one place the batching core is plugged in. It is not merged yet. */
-function createCore(config: Config, gate: GameGate): BatcherCore {
-  const core = createDevelopmentStubCore(config, gate);
-  console.warn('DEVELOPMENT STUB in place of the batching core: no transaction is built or sent.');
-  return core;
-}
 
 let redact = (text: string) => text;
 const describe = (error: unknown) => redact(error instanceof Error ? (error.stack ?? error.message) : String(error));
@@ -41,7 +33,9 @@ async function main(): Promise<void> {
   mkdirSync(config.dataDir, { recursive: true });
   const registry = config.controlPlane ? openGameRegistry(join(config.dataDir, 'games.db')) : null;
   const failures = config.webhook ? openDeliveryFailures(join(config.dataDir, 'webhook.db')) : null;
-  const core = createCore(config, createGameGate(registry));
+  const core = createBatcherCore(coreConfig(config), createGameGate(registry), (level, event, fields) =>
+    console[level === 'info' ? 'log' : 'warn'](redact(JSON.stringify({ level, event, ...fields }))),
+  );
   const server = createApiServer({
     core,
     config,

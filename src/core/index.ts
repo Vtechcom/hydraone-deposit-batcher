@@ -11,7 +11,7 @@ import { Service } from './service.ts';
 import { loadContract, type CoreConfig } from './settings.ts';
 import { Store } from './store.ts';
 
-export { readCoreConfig, type CoreConfig } from './settings.ts';
+export type { CoreConfig } from './settings.ts';
 export type { Log } from './engine/context.ts';
 
 export function createBatcherCore(config: CoreConfig, gate: GameGate, log?: Log): BatcherCore {

@@ -8,7 +8,6 @@ import type { HeadApi, HeadState } from '../head/api.ts';
 import type { Signer } from '../keys.ts';
 import { ScriptFailed } from '../evaluate.ts';
 import { C, isSpendableFunds, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
-import { BATCH_SIZE } from '../select.ts';
 import type { Job, Store } from '../store.ts';
 import { TxTooLarge } from '../tx/build.ts';
 import { refundOutputs } from '../tx/recover.ts';
@@ -22,13 +21,16 @@ export interface EngineSettings {
   /** Below this much spendable ADA no new deposit is taken or batched. */
   pauseBelow: bigint;
   warnBelow: bigint;
+  /** The same for the node's own wallet, which pays increments and decrements. */
+  nodeWalletPauseBelow: bigint;
+  nodeWalletWarnBelow: bigint;
   withdrawalsPerDay: number;
+  /** Decommits the head may make at once, and how long until it may make one more. */
+  withdrawalBurst: number;
+  withdrawalRefillMs: number;
   /** Overrides where the reference script is looked for. */
   scriptReference?: string;
 }
-
-/** 10 ADA and the fees of a full batch, which may all have to be given back. */
-export const defaultPauseBelow = (fee: bigint): bigint => 10_000_000n + BigInt(BATCH_SIZE) * fee;
 
 export interface HeadEvents {
   finalized: Set<string>;

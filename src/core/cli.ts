@@ -3,13 +3,14 @@
 
 import { parseArgs } from 'node:util';
 
+import { loadOperatorConfig } from '../config.ts';
 import { enterpriseAddress, parseWalletAddress } from './address.ts';
 import { createBlockfrost } from './chain/blockfrost.ts';
 import type { ChainApi } from './chain/api.ts';
 import { readOrder, type BatcherScript } from './contract.ts';
-import type { Signer } from './keys.ts';
+import { loadSigner, type Signer } from './keys.ts';
 import { isSpendableFunds, msToSlot } from './ledger.ts';
-import { contractPaths, loadContract, preprodOnly, required, signerFrom } from './settings.ts';
+import { loadContract } from './settings.ts';
 import { buildCollect } from './tx/collect.ts';
 
 /** Pots in one transaction; run again for the rest. */
@@ -74,11 +75,12 @@ async function main(argv: string[], env: Record<string, string | undefined>): Pr
     process.exitCode = 1;
     return;
   }
-  preprodOnly(env);
-  const operator = signerFrom(env, 'OPERATOR_SIGNING_KEY');
+  const config = loadOperatorConfig(env);
+  const operator = loadSigner(config.operatorSigningKey, 'OPERATOR_SIGNING_KEY');
+  const { url, apiKey, requestsPerSecond } = config.l1;
   await collectFees({
-    chain: createBlockfrost({ url: required(env, 'L1_API_URL'), key: required(env, 'L1_API_KEY') }),
-    script: loadContract(contractPaths(env)),
+    chain: createBlockfrost({ url, key: apiKey, requestsPerSecond }),
+    script: loadContract(config),
     operator,
     destination: values.to ? parseWalletAddress(values.to).bech32 : operator.address,
     send: values.yes === true,

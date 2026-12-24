@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig, redactor, startNotices } from '../src/config.ts';
+import { coreConfig, loadConfig, loadOperatorConfig, redactor, startNotices } from '../src/config.ts';
+import { loadSigner } from '../src/core/keys.ts';
+import { C } from '../src/core/ledger.ts';
 
 const VALID = {
   CARDANO_NETWORK: 'preprod',
@@ -58,7 +60,7 @@ describe('configuration', () => {
     const forms = [
       'ab'.repeat(32),
       `5880${'ab'.repeat(128)}`,
-      `ed25519_sk1${'q'.repeat(50)}`,
+      C.PrivateKey.from_normal_bytes(Buffer.from('ab'.repeat(32), 'hex')).to_bech32(),
       JSON.stringify({ type: 'PaymentSigningKeyShelley_ed25519', cborHex: `5820${'ab'.repeat(32)}` }),
     ];
     for (const key of forms) expect(problemOf({ ...VALID, BATCHER_SIGNING_KEY: key })).toBe('');
@@ -141,6 +143,32 @@ describe('configuration', () => {
     expect(plain[0]).toMatch(/^HYDRA_NODE_URL has no TLS/);
     expect(plain[1]).toMatch(/^L1_API_URL has no TLS/);
     expect(plain.join()).not.toMatch(/hydra-node|127\.example/);
+  });
+
+  it('refuses the batcher key as operator: that key stays off the server', () => {
+    const own = loadSigner(VALID.BATCHER_SIGNING_KEY, 'key').keyHash;
+    expect(problemOf({ ...VALID, OPERATOR_KEY_HASH: own })).toContain('operator key must not be on the server');
+  });
+
+  it('hands the core its settings, and the operator only what the command needs', () => {
+    const set = { WITHDRAWAL_BATCHES_BURST: '3', WITHDRAWAL_BATCH_REFILL_SECONDS: '60' };
+    expect(coreConfig(loadConfig({ ...VALID, ...set }))).toMatchObject({
+      withdrawalBurst: 3,
+      withdrawalRefillMs: 60_000,
+      nodeWalletPauseBelow: 10_000_000n,
+      nodeWalletWarnBelow: 30_000_000n,
+      l1RequestsPerSecond: 4,
+      blueprintPath: 'contracts/plutus.json',
+      contractParamsPath: 'contracts/preprod.json',
+    });
+    const operator = loadOperatorConfig({
+      CARDANO_NETWORK: 'preprod',
+      L1_API_URL: VALID.L1_API_URL,
+      L1_API_KEY: VALID.L1_API_KEY,
+      OPERATOR_SIGNING_KEY: 'ef'.repeat(32),
+    });
+    expect(operator.l1.url).toBe(VALID.L1_API_URL);
+    expect(() => loadOperatorConfig({})).toThrow(/CARDANO_NETWORK.*L1_API_URL.*OPERATOR_SIGNING_KEY/);
   });
 
   it('keeps secrets out of logged text', () => {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { Service, type ServiceSettings } from '../src/core/service.ts';
 import { Store } from '../src/core/store.ts';
-import { defaultPauseBelow } from '../src/core/engine/context.ts';
+import { defaultPauseBelow } from '../src/core/settings.ts';
 import { FakeChain, FakeHead } from './fake.ts';
 import { ada, batcher, HEAD_ID, operator, player, script, type Player } from './support.ts';
 
@@ -16,7 +16,11 @@ export const settings: ServiceSettings = {
   maxDeposit: ada(500),
   pauseBelow: defaultPauseBelow(ada(1.5)),
   warnBelow: ada(60),
+  nodeWalletPauseBelow: ada(10),
+  nodeWalletWarnBelow: ada(30),
   withdrawalsPerDay: 10,
+  withdrawalBurst: 6,
+  withdrawalRefillMs: 300_000,
 };
 
 export class World {

@@ -24,8 +24,8 @@ WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
-# The compiled validator, from which the batcher takes its script.
-COPY contracts/plutus.json ./contracts/plutus.json
+# The compiled validator and its parameters, from which the batcher takes its script.
+COPY contracts/plutus.json contracts/preprod.json ./contracts/
 # A new named volume takes the owner of this directory.
 RUN mkdir /data && chown node:node /data
 USER node

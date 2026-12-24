@@ -3,14 +3,15 @@
 
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { loadSigner } from './core/keys.ts';
+import { defaultPauseBelow, type CoreConfig } from './core/settings.ts';
 
 export interface Config {
   port: number;
   dataDir: string;
-  production: boolean;
   network: 'preprod';
   hydra: { url: string; token: string };
-  l1: { url: string; apiKey: string };
+  l1: { url: string; apiKey: string; requestsPerSecond: number };
   batcherSigningKey: string;
   operatorKeyHash: string;
   depositFeeLovelace: bigint;
@@ -20,10 +21,19 @@ export interface Config {
   pauseBelow: bigint;
   /** Below this much the operator is warned. */
   warnBelow: bigint;
+  /** The same for the node's own wallet, which pays increments and decrements. */
+  nodeWalletPauseBelow: bigint;
+  nodeWalletWarnBelow: bigint;
   /** Withdrawals of one owner in 24 hours. */
   withdrawalsPerDay: number;
+  /** Decommits the head may make at once, and how long until it may make one more. */
+  withdrawalBatchesBurst: number;
+  withdrawalBatchRefillSeconds: number;
   /** `txHash#index` of the reference script; null lets the core find or publish its own. */
   scriptReference: string | null;
+  /** The compiled validator and its parameters. */
+  blueprintPath: string;
+  contractParamsPath: string;
   /** Set when this batcher is connected to HydraOne: admin API and per-game deposits. */
   controlPlane: { keyId: string; secret: string } | null;
   webhook: { url: string; keyId: string; secret: string } | null;
@@ -40,6 +50,17 @@ export class ConfigError extends Error {
 }
 
 export type ReadSecretFile = (path: string) => string;
+type Env = Record<string, string | undefined>;
+
+/** The forms of a signing key are those `loadSigner` takes; this checks by loading. */
+const keyProblem = (text: string, name: string): string | null => {
+  try {
+    loadSigner(text, name);
+    return null;
+  } catch (error) {
+    return (error as Error).message;
+  }
+};
 
 /** The key itself, also when it came as the JSON key file of cardano-cli. */
 function keyText(text: string): string {
@@ -52,17 +73,12 @@ function keyText(text: string): string {
   }
 }
 
-/** The forms the core can load: bech32, or hex with or without the CBOR prefix of cardano-cli. */
-const SIGNING_KEY = /^(?:(?:5820)?[0-9a-fA-F]{64}|5880[0-9a-fA-F]{256}|ed25519e?_sk1[02-9ac-hj-np-z]+)$/;
-
-export function loadConfig(
-  env: Record<string, string | undefined>,
-  readSecretFile: ReadSecretFile = (path) => readFileSync(path, 'utf8'),
-): Config {
+/** Reads variables and collects what is wrong with them, by name. */
+function reader(env: Env, readSecretFile: ReadSecretFile) {
   const problems: string[] = [];
 
   // An empty variable counts as unset: compose passes `${NAME:-}` as an empty string.
-  const optional = (name: string): string | undefined => env[name] || undefined;
+  const optional = (name: string): string | undefined => env[name]?.trim() || undefined;
 
   const required = (name: string): string => {
     const value = optional(name);
@@ -93,6 +109,13 @@ export function loadConfig(
     const value = secret(name);
     if (value === undefined) problems.push(`${name} is missing (or ${name}_FILE)`);
     return value ?? '';
+  };
+
+  const signingKey = (name: string): string => {
+    const value = requiredSecret(name);
+    const problem = value ? keyProblem(value, name) : null;
+    if (problem) problems.push(problem);
+    return value;
   };
 
   const matching = (name: string, value: string, pattern: RegExp, expected: string): string => {
@@ -127,27 +150,72 @@ export function loadConfig(
     return fallback;
   };
 
-  const network = required('CARDANO_NETWORK');
-  if (network && network !== 'preprod') problems.push('CARDANO_NETWORK must be preprod');
+  // ---- what the service and the operator's command both need
 
+  const network = (): 'preprod' => {
+    const value = required('CARDANO_NETWORK');
+    if (value && value !== 'preprod') problems.push('CARDANO_NETWORK must be preprod');
+    return 'preprod';
+  };
+
+  const l1 = () => ({
+    url: url('L1_API_URL', required('L1_API_URL'), ['http:', 'https:']),
+    apiKey: requiredSecret('L1_API_KEY'),
+    requestsPerSecond: integer('L1_REQUESTS_PER_SECOND', 4, 1, 1000),
+  });
+
+  /** The compiled validator and the parameters it is deployed with. */
+  const contract = () => ({
+    blueprintPath: optional('BATCHER_BLUEPRINT') ?? 'contracts/plutus.json',
+    contractParamsPath: optional('BATCHER_PARAMS') ?? 'contracts/preprod.json',
+  });
+
+  const check = <T>(config: T): T => {
+    if (problems.length > 0) throw new ConfigError(problems);
+    return config;
+  };
+
+  return {
+    problems,
+    optional,
+    required,
+    requiredSecret,
+    signingKey,
+    matching,
+    url,
+    integer,
+    lovelace,
+    network,
+    l1,
+    contract,
+    check,
+  };
+}
+
+const readFile: ReadSecretFile = (path) => readFileSync(path, 'utf8');
+
+export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile): Config {
+  const read = reader(env, readSecretFile);
+  const { problems, optional, required, requiredSecret, matching, url, integer, lovelace } = read;
+
+  const network = read.network();
   const hydra = {
     url: url('HYDRA_NODE_URL', required('HYDRA_NODE_URL'), ['ws:', 'wss:', 'http:', 'https:']),
     token: requiredSecret('HYDRA_NODE_TOKEN'),
   };
-  const l1 = {
-    url: url('L1_API_URL', required('L1_API_URL'), ['http:', 'https:']),
-    apiKey: requiredSecret('L1_API_KEY'),
-  };
-  const batcherSigningKey = requiredSecret('BATCHER_SIGNING_KEY');
-  if (batcherSigningKey && !SIGNING_KEY.test(keyText(batcherSigningKey))) {
-    problems.push('BATCHER_SIGNING_KEY must be a signing key: bech32, a cardano-cli key file, or hex');
-  }
+  const l1 = read.l1();
+  const batcherSigningKey = read.signingKey('BATCHER_SIGNING_KEY');
   const operatorKeyHash = matching(
     'OPERATOR_KEY_HASH',
     required('OPERATOR_KEY_HASH'),
     /^[0-9a-f]{56}$/,
     'a key hash: 56 lower case hex characters',
   );
+  if (operatorKeyHash && batcherSigningKey && !keyProblem(batcherSigningKey, 'BATCHER_SIGNING_KEY')) {
+    if (loadSigner(batcherSigningKey, 'BATCHER_SIGNING_KEY').keyHash === operatorKeyHash) {
+      problems.push('OPERATOR_KEY_HASH is the batcher key: the operator key must not be on the server');
+    }
+  }
   const fee = matching(
     'DEPOSIT_FEE_LOVELACE',
     required('DEPOSIT_FEE_LOVELACE'),
@@ -155,10 +223,10 @@ export function loadConfig(
     'a whole number of lovelace',
   );
 
-  // The defaults of the core (spec §6). The level that pauses covers 10 ADA and the fees of a
-  // full batch of 20, which may all have to be given back.
+  // The level that pauses covers 10 ADA and the fees of a full batch, which may all have to be
+  // given back (spec §6).
   const depositFeeLovelace = /^\d+$/.test(fee) ? BigInt(fee) : 0n;
-  const pauseBelow = lovelace('PAUSE_BELOW_LOVELACE', 10_000_000n + 20n * depositFeeLovelace);
+  const pauseBelow = lovelace('PAUSE_BELOW_LOVELACE', defaultPauseBelow(depositFeeLovelace));
   const warnBelow = lovelace('WARN_BELOW_LOVELACE', (pauseBelow * 3n) / 2n);
   const reference = matching(
     'SCRIPT_REFERENCE',
@@ -203,11 +271,10 @@ export function loadConfig(
     problems.push('TRUSTED_PROXY_HEADER must be a header name');
   }
 
-  const config: Config = {
+  return read.check({
     port: integer('PORT', 3000, 1, 65535),
     dataDir: optional('DATA_DIR') ?? './data',
-    production: env['NODE_ENV'] === 'production',
-    network: 'preprod',
+    network,
     hydra,
     l1,
     batcherSigningKey,
@@ -216,8 +283,13 @@ export function loadConfig(
     maxDeposit: lovelace('MAX_DEPOSIT_LOVELACE', 500_000_000n, 3_000_000n),
     pauseBelow,
     warnBelow,
+    nodeWalletPauseBelow: lovelace('NODE_WALLET_PAUSE_BELOW_LOVELACE', 10_000_000n),
+    nodeWalletWarnBelow: lovelace('NODE_WALLET_WARN_BELOW_LOVELACE', 30_000_000n),
     withdrawalsPerDay: integer('WITHDRAWALS_PER_DAY', 10, 1, 100_000),
+    withdrawalBatchesBurst: integer('WITHDRAWAL_BATCHES_BURST', 6, 1, 1000),
+    withdrawalBatchRefillSeconds: integer('WITHDRAWAL_BATCH_REFILL_SECONDS', 300, 1, 86_400),
     scriptReference: reference || null,
+    ...read.contract(),
     controlPlane,
     webhook,
     trustedProxyHeader: proxyHeader,
@@ -225,10 +297,44 @@ export function loadConfig(
       ipPerMinute: integer('RATE_LIMIT_IP_PER_MINUTE', 300, 1, 100_000),
       addressPerMinute: integer('RATE_LIMIT_ADDRESS_PER_MINUTE', 10, 1, 100_000),
     },
-  };
+  });
+}
 
-  if (problems.length > 0) throw new ConfigError(problems);
-  return config;
+/** What `fees collect` needs on the operator's machine (spec §4.2). */
+export function loadOperatorConfig(env: Env, readSecretFile: ReadSecretFile = readFile) {
+  const read = reader(env, readSecretFile);
+  read.network();
+  return read.check({
+    l1: read.l1(),
+    operatorSigningKey: read.signingKey('OPERATOR_SIGNING_KEY'),
+    ...read.contract(),
+  });
+}
+
+/** The part of the configuration the core runs on. */
+export function coreConfig(config: Config): CoreConfig {
+  return {
+    nodeUrl: config.hydra.url,
+    nodeToken: config.hydra.token,
+    l1Url: config.l1.url,
+    l1Key: config.l1.apiKey,
+    l1RequestsPerSecond: config.l1.requestsPerSecond,
+    batcher: loadSigner(config.batcherSigningKey, 'BATCHER_SIGNING_KEY'),
+    operator: config.operatorKeyHash,
+    depositFee: config.depositFeeLovelace,
+    maxDeposit: config.maxDeposit,
+    pauseBelow: config.pauseBelow,
+    warnBelow: config.warnBelow,
+    nodeWalletPauseBelow: config.nodeWalletPauseBelow,
+    nodeWalletWarnBelow: config.nodeWalletWarnBelow,
+    withdrawalsPerDay: config.withdrawalsPerDay,
+    withdrawalBurst: config.withdrawalBatchesBurst,
+    withdrawalRefillMs: config.withdrawalBatchRefillSeconds * 1000,
+    ...(config.scriptReference !== null && { scriptReference: config.scriptReference }),
+    dataDir: config.dataDir,
+    blueprintPath: config.blueprintPath,
+    contractParamsPath: config.contractParamsPath,
+  };
 }
 
 /** `hostname` as `URL` gives it. */
