@@ -1,0 +1,16 @@
+name = "vtechcom/deposit-batcher"
+version = "0.1.0"
+compiler = "v1.1.21"
+plutus = "v3"
+license = "Apache-2.0"
+description = "Batch deposits into and withdrawals out of a Hydra head"
+
+[repository]
+user = "Vtechcom"
+project = "hydraone-deposit-batcher"
+platform = "github"
+
+[[dependencies]]
+name = "aiken-lang/stdlib"
+version = "v3.1.0"
+source = "github"
