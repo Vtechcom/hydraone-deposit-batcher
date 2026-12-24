@@ -7,6 +7,13 @@ settings:
 importers:
 
   .:
+    dependencies:
+      '@emurgo/cardano-serialization-lib-nodejs':
+        specifier: 17.0.0
+        version: 17.0.0
+      scalus:
+        specifier: 1.5.0
+        version: 1.5.0
     devDependencies:
       '@eslint/js':
         specifier: ^10.0.1
@@ -34,6 +41,9 @@ packages:
 
   '@cacheable/utils@2.5.2':
     resolution: {integrity: sha512-tg+/fHidqcD3cDa1n3CzrGjCVL9UzxP4UORvMgNtR1qSa3k95v8qkD3JfigHJwkoyec3ewI4pDlSIvWbs709pQ==}
+
+  '@emurgo/cardano-serialization-lib-nodejs@17.0.0':
+    resolution: {integrity: sha512-OXayQwnQXhvgEbKSNKuQCpCTrg9LvFDbr+vHPnO/9tVrRhx/Bts+g+9d6TiI15/vAeJ0NkA3tuuiJpPTS5kD6w==}
 
   '@eslint-community/eslint-utils@4.10.1':
     resolution: {integrity: sha512-cuadcxVFE8sDK6iWJbs8Sn0av2Nrh2QSGQhVlBW9AaAHqHwjWsZHT8LJ4hFGPh7ASBV2deFdM7H/DPjulmh8rg==}
@@ -667,6 +677,10 @@ packages:
     engines: {node: ^20.19.0 || >=22.12.0}
     hasBin: true
 
+  scalus@1.5.0:
+    resolution: {integrity: sha512-pL2nHSpRXp95jCs8vRiWrYdjgEdF+NmQAHmQ6bC2Tus/odLa59oZx1OBTGEqndZl53i0CK9XYvjKdUfxZVkwiQ==}
+    engines: {node: '>=18'}
+
   semver@7.8.6:
     resolution: {integrity: sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==}
     engines: {node: '>=10'}
@@ -842,6 +856,8 @@ snapshots:
     dependencies:
       hashery: 3.0.6
       keyv: 5.6.0
+
+  '@emurgo/cardano-serialization-lib-nodejs@17.0.0': {}
 
   '@eslint-community/eslint-utils@4.10.1(eslint@10.17.0)':
     dependencies:
@@ -1410,6 +1426,8 @@ snapshots:
       '@rolldown/binding-wasm32-wasi': 1.5.1
       '@rolldown/binding-win32-arm64-msvc': 1.5.1
       '@rolldown/binding-win32-x64-msvc': 1.5.1
+
+  scalus@1.5.0: {}
 
   semver@7.8.6: {}
 

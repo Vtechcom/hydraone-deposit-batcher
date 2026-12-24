@@ -1,0 +1,121 @@
+import { describe, expect, it } from 'vitest';
+
+import { ScriptFailed } from '../src/core/evaluate.ts';
+import { C, msToSlot, slotToMs, type Utxo } from '../src/core/ledger.ts';
+import { TxTooLarge } from '../src/core/tx/build.ts';
+import { buildBatchDeposit, buildHeadWithdraw, buildL1Withdraw, type BatchDepositInput } from '../src/core/tx/batch.ts';
+import {
+  ada,
+  batcher,
+  depositOrder,
+  depositUtxo,
+  feeWallet,
+  HEAD_ID,
+  operator,
+  params,
+  player,
+  potUtxo,
+  referenceScript,
+  script,
+  signer,
+  utxo,
+  withdrawOrder,
+  withdrawUtxo,
+} from './support.ts';
+
+const validFrom = msToSlot(Date.parse('2026-12-24T10:00:00Z'));
+const validTo = validFrom + 120;
+
+const batch = (over: Partial<BatchDepositInput> = {}): BatchDepositInput => ({
+  script,
+  referenceScript: referenceScript(),
+  params,
+  wallet: feeWallet(),
+  operator: operator.keyHash,
+  headId: HEAD_ID,
+  orders: [depositUtxo(depositOrder(player(1))), depositUtxo(depositOrder(player(2)))],
+  pots: [potUtxo(ada(7))],
+  deadline: slotToMs(validTo) + script.minLockMs + 10_000,
+  validFrom,
+  validTo,
+  ...over,
+});
+
+const outputs = (cbor: string) => {
+  const body = C.Transaction.from_hex(cbor).body().outputs();
+  return Array.from({ length: body.len() }, (_, i) => ({
+    address: body.get(i).address().to_bech32(),
+    lovelace: BigInt(body.get(i).amount().coin().to_str()),
+  }));
+};
+
+describe('batch deposit', () => {
+  it('pays the Hydra script the amounts and the pot the fees', () => {
+    const tx = buildBatchDeposit(batch());
+    const [deposit, pot] = outputs(tx.cbor);
+    expect(deposit!.lovelace).toBe(ada(10));
+    expect(pot).toEqual({ address: script.address, lovelace: ada(10) });
+  });
+
+  it('opens the pot itself when the first fee is enough, and tops it up when not', () => {
+    const one = [depositUtxo(depositOrder(player(1)))];
+    expect(outputs(buildBatchDeposit(batch({ orders: one, pots: [] })).cbor)[1]!.lovelace).toBe(ada(1.5));
+    const cheap = [depositUtxo(depositOrder(player(1), { fee: 0n }))];
+    const tx = buildBatchDeposit(batch({ orders: cheap, pots: [] }));
+    expect(outputs(tx.cbor)[1]!.lovelace).toBeGreaterThan(ada(0.9));
+  });
+
+  it('fits 20 orders in the limits, and refuses 60', () => {
+    const of = (n: number) => Array.from({ length: n }, (_, i) => depositUtxo(depositOrder(player(i))));
+    const twenty = buildBatchDeposit(batch({ orders: of(20) }));
+    expect(twenty.size).toBeLessThan(params.maxTxSize);
+    // B0 measured 4.4 million memory units for 20 with the trial's validator.
+    expect(twenty.units.mem).toBeLessThan(params.maxTxExMem / 2);
+    expect(() => buildBatchDeposit(batch({ orders: of(60) }))).toThrow(TxTooLarge);
+  });
+
+  it.each<[string, Partial<BatchDepositInput>]>([
+    ['another head', { orders: [depositUtxo(depositOrder(player(1), { headId: 'cd'.repeat(28) }))] }],
+    ['another batcher', { orders: [depositUtxo(depositOrder(player(1), { batcher: signer('other').keyHash }))] }],
+    ['another operator', { orders: [depositUtxo(depositOrder(player(1), { operator: signer('other').keyHash }))] }],
+    ['a payout below 1 ADA', { orders: [depositUtxo(depositOrder(player(1)), ada(0.9))] }],
+    ['a pot of another operator', { pots: [potUtxo(ada(7), signer('other').keyHash)] }],
+    ['a deadline that leaves the head too little time', { deadline: slotToMs(validTo) + script.minLockMs - 1000 }],
+    ['a deadline that locks the money too long', { deadline: slotToMs(validFrom) + script.maxLockMs + 1000 }],
+  ])('is refused by the validator with %s', (_, over) => {
+    expect(() => buildBatchDeposit(batch(over))).toThrow(ScriptFailed);
+  });
+});
+
+describe('batch withdrawal', () => {
+  const orders = () => [
+    withdrawUtxo(withdrawOrder(player(1)), ada(2)),
+    withdrawUtxo(withdrawOrder(player(2)), ada(4)),
+    withdrawUtxo(withdrawOrder(player(1)), ada(3)),
+  ];
+  const headParams = { ...params, minFeeA: 0, minFeeB: 0, priceMem: 0, priceStep: 0, refScriptFeePerByte: 0 };
+  const collateral = (): Utxo => utxo(batcher.address, ada(1));
+
+  it('pays every order in the head, without a fee and signed by the batcher', () => {
+    const list = orders();
+    const tx = buildHeadWithdraw({ script, params: headParams, batcher: batcher.keyHash, orders: list, collateral: collateral() });
+    expect(tx.fee).toBe(0n);
+    expect(outputs(tx.cbor).map((o) => o.lovelace).sort()).toEqual([ada(2), ada(3), ada(4)].sort());
+    const required = C.Transaction.from_hex(tx.cbor).body().required_signers()!;
+    expect(required.get(0).to_hex()).toBe(batcher.keyHash);
+  });
+
+  it('pays them on L1 from the fee wallet when the head is closed', () => {
+    const tx = buildL1Withdraw({ referenceScript: referenceScript(), params, wallet: feeWallet(), orders: orders(), validTo });
+    expect(tx.fee).toBeGreaterThan(0n);
+    expect(outputs(tx.cbor)).toHaveLength(4);
+  });
+
+  it('is refused by the validator for an order of another batcher, or signed by another key', () => {
+    const other = signer('other').keyHash;
+    const theirs = [withdrawUtxo(withdrawOrder(player(1), { batcher: other }))];
+    const base = { script, params: headParams, collateral: collateral() };
+    expect(() => buildHeadWithdraw({ ...base, batcher: batcher.keyHash, orders: theirs })).toThrow(ScriptFailed);
+    expect(() => buildHeadWithdraw({ ...base, batcher: other, orders: orders() })).toThrow(ScriptFailed);
+  });
+});
