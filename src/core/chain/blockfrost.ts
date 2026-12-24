@@ -57,7 +57,7 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
   }
 
   /** `body` is the same bytes on every attempt. */
-  async function call(path: string, body?: Uint8Array): Promise<{ status: number; text: string }> {
+  async function call(path: string, body?: Uint8Array): Promise<{ status: number; text: string; attempt: number }> {
     for (let attempt = 1; ; attempt++) {
       await turn();
       let status: number;
@@ -75,7 +75,7 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
         status = 0;
       }
       const transient = status === 0 || status === 425 || status === 429 || status >= 500;
-      if (!transient) return { status, text };
+      if (!transient) return { status, text, attempt };
       if (attempt >= attempts) throw new ChainUnavailable(`the chain API failed on ${path} (${status || 'no answer'})`);
       await sleep(Math.min(500 * 2 ** (attempt - 1), 8000));
     }
@@ -171,6 +171,13 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
       };
     },
 
+    async inclusion(txHash) {
+      const tx = await get<{ block_height: number; block_time: number }>(`/txs/${txHash}`);
+      if (!tx) return null;
+      const tip = await need<{ height: number }>('/blocks/latest');
+      return { depth: Math.max(0, tip.height - tx.block_height), time: tx.block_time * 1000 };
+    },
+
     async addressTransactions(address, limit) {
       const all: string[] = [];
       for (let page = 1; all.length < limit; page++) {
@@ -195,8 +202,10 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
     },
 
     async submit(txCbor) {
-      const { status, text } = await call('/tx/submit', Uint8Array.from(Buffer.from(txCbor, 'hex')));
+      const { status, text, attempt } = await call('/tx/submit', Uint8Array.from(Buffer.from(txCbor, 'hex')));
       if (status === 200 || status === 202) return;
+      // After an attempt that got no answer, a refusal may be of a copy of what was taken.
+      if (status === 400 && attempt > 1) throw new ChainUnavailable('a resent transaction was refused: unknown');
       if (status === 400) throw new SubmitRejected(`the ledger refused the transaction: ${text.slice(0, 600)}`);
       throw new ChainUnavailable(`the chain API answered ${status} to /tx/submit`);
     },

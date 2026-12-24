@@ -158,7 +158,8 @@ describe('a batch that never reaches a block', () => {
     await world.service.pass();
     const first = world.jobs('deposit')[0]!.txId;
     world.chain.dropping = false;
-    await world.run(1, 200);
+    // Well past the upper bound: a batch is not given up for being a little late.
+    await world.run(1, 400);
     await world.run(2);
     const second = world.jobs('deposit')[0]!.txId;
     expect(second).not.toBe(first);
@@ -231,6 +232,8 @@ describe('a deposit the head did not take', () => {
       const { who, job } = await expired(1);
       const before = fresh(who[0]!);
       somebodyElseRecovers(job.txId);
+      // The recovery counts once it is deep enough.
+      for (let i = 0; i < 3; i++) world.chain.mine(1);
       await world.service.pass();
       await world.service.pass();
       expect(world.jobs('fee-refund')).toHaveLength(1);

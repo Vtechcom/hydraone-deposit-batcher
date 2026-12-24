@@ -19,7 +19,8 @@ export type HeadEvent =
   | { tag: 'DepositActivated'; depositTxId: string }
   | { tag: 'DepositExpired'; depositTxId: string }
   | { tag: 'CommitFinalized'; depositTxId: string }
-  | { tag: 'DecommitFinalized' }
+  /** `txIds`: the transactions in the head whose outputs the node says are now on L1. */
+  | { tag: 'DecommitFinalized'; txIds: string[] }
   | { tag: 'DecommitInvalid'; txId: string; reason: string }
   /** Anything else that may change what there is to do. */
   | { tag: 'Changed' };

@@ -182,6 +182,9 @@ export class FakeChain implements ChainApi {
   mempool: Parsed[] = [];
   /** Every submit call, in order. */
   readonly submitted: { txId: string; cbor: string }[] = [];
+  /** The number of the latest block, and the block and time of each transaction. */
+  height = 0;
+  readonly blocks = new Map<string, { height: number; time: number }>();
   /** Set to make calls fail. */
   down = false;
   /** How often each thing was asked for. */
@@ -198,6 +201,7 @@ export class FakeChain implements ChainApi {
     const u: Utxo = { txHash: txHash(), index: 0, address, lovelace, hasAssets: false };
     this.#put(u);
     this.txs.set(u.txHash, { inputs: [], outputs: [refOf(u)], metadata: null });
+    this.blocks.set(u.txHash, { height: this.height, time: this.now });
     return u;
   }
 
@@ -212,6 +216,7 @@ export class FakeChain implements ChainApi {
     const made = outputs.map((o, index) => ({ ...o, txHash: id, index }));
     made.forEach((u) => this.#put(u));
     this.txs.set(id, { inputs: spent, outputs: made.map(refOf), metadata: null });
+    this.blocks.set(id, { height: this.height, time: this.now });
     return id;
   }
 
@@ -219,6 +224,7 @@ export class FakeChain implements ChainApi {
   mine(seconds = 20): string[] {
     this.now += seconds * 1000;
     this.slot = msToSlot(this.now);
+    this.height++;
     const taken: string[] = [];
     for (const tx of this.mempool) {
       if (tx.validTo !== null && this.slot >= tx.validTo) continue;
@@ -231,6 +237,7 @@ export class FakeChain implements ChainApi {
         outputs: tx.outputs.map(refOf),
         metadata: tx.metadata,
       });
+      this.blocks.set(tx.txId, { height: this.height, time: this.now });
       taken.push(tx.txId);
     }
     this.mempool = [];
@@ -277,6 +284,11 @@ export class FakeChain implements ChainApi {
         return u;
       }),
     };
+  }
+  async inclusion(id: string) {
+    this.#reach();
+    const block = this.blocks.get(id);
+    return block && this.txs.has(id) ? { depth: this.height - block.height, time: block.time } : null;
   }
   async addressTransactions(address: string, limit: number) {
     this.#reach();
@@ -333,6 +345,7 @@ export class FakeHead implements HeadApi {
   readonly snapshot = new Map<string, Utxo>();
   readonly pending = new Map<string, { commits: Commit[]; deadline: number; activated: boolean }>();
   decommitting: Utxo[] | null = null;
+  #decommitTx = '';
   readonly decommits: string[] = [];
   listener: (event: HeadEvent) => void = () => {};
   readonly chain: FakeChain;
@@ -382,11 +395,14 @@ export class FakeHead implements HeadApi {
     return u;
   }
 
+  /** The decrement: the node's wallet pays the fee of the transaction that pays the players. */
   finalizeDecommit({ silently = false } = {}): void {
     const outputs = this.decommitting!;
     this.decommitting = null;
-    this.chain.force([], outputs);
-    if (!silently) this.listener({ tag: 'DecommitFinalized' });
+    const fuel = this.chain.unspent(nodeKey.address)[0]!;
+    const change = { address: nodeKey.address, lovelace: fuel.lovelace - 500_000n, hasAssets: false };
+    this.chain.force([refOf(fuel)], [...outputs, change]);
+    if (!silently) this.listener({ tag: 'DecommitFinalized', txIds: [this.#decommitTx] });
   }
 
   close(): void {
@@ -445,9 +461,10 @@ export class FakeHead implements HeadApi {
   }
 
   async decommit(cbor: string) {
+    // hydra-node 2.5.0 answers 400 "Decommit invalid" whatever the reason; the event tells it.
     const refuse = (reason: string) => {
       this.listener({ tag: 'DecommitInvalid', txId: parse(cbor).txId, reason });
-      return { ok: false as const, reason };
+      return { ok: false as const, reason: '"Decommit invalid"' };
     };
     if ([...this.pending.values()].some((d) => d.activated)) return refuse('DepositInFlight');
     if (this.decommitting) return refuse('DecommitAlreadyInFlight');
@@ -458,6 +475,7 @@ export class FakeHead implements HeadApi {
       return refuse(`DecommitTxInvalid ${(error as Error).message}`);
     }
     this.decommits.push(tx.txId);
+    this.#decommitTx = tx.txId;
     tx.inputs.forEach((ref) => this.snapshot.delete(ref));
     this.decommitting = tx.outputs;
     return { ok: true as const };

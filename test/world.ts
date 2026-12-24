@@ -22,6 +22,7 @@ export const settings: ServiceSettings = {
   withdrawalBurst: 6,
   withdrawalRefillMs: 300_000,
   depositStallMs: 600_000,
+  confirmationBlocks: 3,
 };
 
 export class World {
@@ -85,7 +86,7 @@ export class World {
    * database holds fee refunds back.
    */
   async ready(): Promise<void> {
-    await this.run(2);
+    await this.run(4);
     this.chain.mine(300);
     await this.service.pass();
   }

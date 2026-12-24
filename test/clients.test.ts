@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { createBlockfrost } from '../src/core/chain/blockfrost.ts';
 import { ChainUnavailable, SubmitRejected } from '../src/core/chain/api.ts';
-import type { HeadEvent } from '../src/core/head/api.ts';
+import { HeadUnavailable, type HeadEvent } from '../src/core/head/api.ts';
 import { createHeadClient, parseParams } from '../src/core/head/client.ts';
 
 describe('the chain API', () => {
@@ -35,6 +35,11 @@ describe('the chain API', () => {
     expect(calls.map((c) => Buffer.from(c.init.body as Uint8Array).toString('hex'))).toEqual(['84a0', '84a0', '84a0']);
   });
 
+  it('does not take the refusal of a copy, sent after no answer, for a refusal', async () => {
+    const { chain } = answers([new Error('timeout'), 400], 'All inputs are spent');
+    await expect(chain.submit('84a0')).rejects.toThrow(ChainUnavailable);
+  });
+
   it('tells a refusal from no answer, naming neither the address nor the key', async () => {
     await expect(answers([400], 'BadInputs').chain.submit('84a0')).rejects.toThrow(SubmitRejected);
     const failed = await answers([500, 500, 500]).chain.tip().catch((e: unknown) => e as Error);
@@ -59,6 +64,8 @@ async function fakeNode() {
       response.end(JSON.stringify({ [`${'ab'.repeat(32)}#1`]: { address: 'addr_test1x', value } }));
     } else if (request.url === '/decommit') {
       response.writeHead(400).end('"DepositInFlight"');
+    } else if (request.url === '/commits') {
+      response.end('<html>starting</html>');
     } else response.writeHead(503).end('"SubmitTxRejected"');
   });
   server.on('upgrade', (request: IncomingMessage, socket: Duplex) => {
@@ -149,6 +156,8 @@ describe('the node', () => {
     const signed = '84a300d90102800180020aa0f5f6';
     await expect(head.decommit(signed)).resolves.toMatchObject({ ok: false, reason: '"DepositInFlight"' });
     await expect(head.submit(signed)).rejects.toThrow('503');
+    // A waiting page of a proxy is an unreachable node, not a broken pass.
+    await expect(head.pendingDeposits()).rejects.toThrow(HeadUnavailable);
     expect(node.seen.every((s) => s.key === 't0ken')).toBe(true);
   });
 

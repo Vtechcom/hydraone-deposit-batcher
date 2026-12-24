@@ -10,6 +10,7 @@ import { buildReferenceScript } from '../tx/batch.ts';
 import {
   busyOnL1,
   close,
+  confirmed,
   depositTiming,
   feeWallet,
   headMinAdaTooLow,
@@ -84,7 +85,17 @@ async function readWorld(engine: Engine): Promise<World> {
  */
 async function readMoney(engine: Engine, world: World): Promise<boolean> {
   const busy = engine.stale || busyOnL1(engine, world.script);
-  if (busy) world.tipSlot = (await engine.chain.tip()).slot;
+  if (busy) {
+    world.tipSlot = (await engine.chain.tip()).slot;
+    const ahead = msToSlot(engine.now()) - world.tipSlot;
+    warn(
+      engine,
+      'clock',
+      ahead > 300 || ahead < -120
+        ? `this machine's clock and the chain differ by ${ahead} seconds; set the clock`
+        : null,
+    );
+  }
   if (!fresh(engine, engine.read.wallet, busy ? 0 : WALLET_IDLE_MS)) {
     engine.read.wallet = { at: engine.now(), value: await engine.chain.utxos(engine.batcher.address) };
   }
@@ -138,7 +149,7 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
   const found = world.wallet.find((u) => u.refScriptHash === hash);
   const jobs = engine.store.openJobs('reference');
   if (found) {
-    for (const job of jobs) close(engine, job, 'done');
+    for (const job of jobs) if (await confirmed(engine, job.txId)) close(engine, job, 'done');
     warn(engine, 'reference-script', null);
     return { ...found, refScript: cbor };
   }
@@ -215,6 +226,17 @@ function survey(engine: Engine, world: World): void {
   }
 }
 
+function warnUnproven(engine: Engine): void {
+  const lost = engine.store.openJobs('withdraw-head').filter((j) => j.data.unproven);
+  warn(
+    engine,
+    'withdrawal-unproven',
+    lost.length
+      ? `no payout on L1 was found for ${lost.map((j) => j.txId).join(', ')}: nothing is reported for their orders`
+      : null,
+  );
+}
+
 function warnStalled(engine: Engine): void {
   const stalled = stalledBatches(engine).map((j) => j.txId);
   warn(
@@ -253,6 +275,7 @@ export async function tick(engine: Engine): Promise<Seen | null> {
     await attempt(engine, 'follow-deposits', () => followDeposits(engine, world));
     warnStalled(engine);
     await attempt(engine, 'follow-withdrawals', () => followWithdrawals(engine, world));
+    warnUnproven(engine);
     await attempt(engine, 'follow-players', () => followPlayers(engine, world));
     if (ready) {
       await attempt(engine, 'fee-refunds', () => giveFeesBack(engine, world));

@@ -3,17 +3,19 @@
 
 import type { DepositOrder } from '../../ports.ts';
 import { enterpriseAddress } from '../address.ts';
-import type { TxOnChain } from '../chain/api.ts';
+import { ChainUnavailable, type TxOnChain } from '../chain/api.ts';
 import { readHydraDeposit, readOrder, type Commit } from '../contract.ts';
 import { msToSlot, parseRef, refOf, slotToMs, sortInputs, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE, selectDeposits, type DepositRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
 import { buildBatchDeposit, drawNames, FEE_REFUND_LABEL, type OrderUtxo } from '../tx/batch.ts';
-import { buildFeeRefund, buildRecovery, type FeeRefund } from '../tx/recover.ts';
+import { NotEnoughFunds } from '../tx/build.ts';
+import { buildFeeRefund, buildRecovery, refundOutputs, type FeeRefund } from '../tx/recover.ts';
 import {
   brokenOrders,
   buildWhatFits,
   close,
+  confirmed,
   depositTiming,
   depositWindow,
   headMinAdaTooLow,
@@ -22,6 +24,7 @@ import {
   feeWallet,
   holdsLease,
   inFlight,
+  nowSlot,
   reservedLovelace,
   send,
   settle,
@@ -34,6 +37,10 @@ import {
 /** The upper bound of a batch, from the last block (spec §6). */
 const BATCH_VALID_SLOTS = 90;
 const BATCH_LOWER_MARGIN_SLOTS = 30;
+/** Past its upper bound by this, some blocks, a batch not seen can be given up. */
+const BATCH_GIVE_UP_SLOTS = 180;
+/** What the fee wallet keeps beside the fees it may have to give back, for the recoveries. */
+const RECOVERY_FLOOR = 10_000_000n;
 const RECOVERY_VALID_SLOTS = 300;
 export const FEE_REFUND_VALID_SLOTS = 180;
 const HISTORY_LIMIT = 200;
@@ -111,7 +118,9 @@ function returned(engine: Engine, job: Job, refunded: readonly string[]): void {
  * is no longer listed was spent since, which only its owner can.
  */
 function arrived(engine: Engine, world: World, order: JobOrder): boolean {
-  const held = world.snapshot?.find((u) => refOf(u) === order.head);
+  // Not to be checked now: the deposit waits until the head can be read.
+  if (!world.snapshot) return false;
+  const held = world.snapshot.find((u) => refOf(u) === order.head);
   if (!held) return true;
   const right = held.address === order.recipient && held.lovelace === BigInt(order.amount);
   if (!right) warn(engine, 'deposit-mismatch', `the head holds something else than the deposit of ${order.ref}`);
@@ -147,24 +156,55 @@ async function recover(engine: Engine, world: World, job: Job, deposit: Utxo, co
   const orders = job.data.orders ?? [];
   const refunds: FeeRefund[] = orders.map((o) => ({ ...parseRef(o.ref), address: o.recipient, fee: BigInt(o.fee) }));
   const validTo = world.tipSlot + RECOVERY_VALID_SLOTS;
-  const tx = buildRecovery({
-    params: world.params,
-    wallet: feeWallet(engine, world),
-    deposit,
-    commits,
-    hydraScript: await hydraScript(engine),
-    refunds,
-    validFrom,
-    validTo,
-  });
+  const wallet = feeWallet(engine, world);
+  const script = await hydraScript(engine);
+  const build = (given: FeeRefund[]) =>
+    buildRecovery({
+      params: world.params,
+      wallet,
+      deposit,
+      commits,
+      hydraScript: script,
+      refunds: given,
+      validFrom,
+      validTo,
+    });
+  let given = refunds;
+  let tx;
+  try {
+    tx = build(given);
+  } catch (error) {
+    if (!(error instanceof NotEnoughFunds)) throw error;
+    // The players' own money comes first; the fees stay owed until the wallet can pay them.
+    given = [];
+    tx = build(given);
+  }
   const stored = engine.store.addJob({
     txId: tx.txId,
     kind: 'recover',
     cbor: engine.batcher.sign(tx.cbor),
     validTo,
-    data: { depositTxId: job.txId, refunded: orders.filter((o) => BigInt(o.fee) > 0n).map((o) => o.ref) },
+    data: { depositTxId: job.txId, refunded: given.length ? orders.filter((o) => BigInt(o.fee) > 0n).map((o) => o.ref) : [] },
   });
   await send(engine, stored);
+}
+
+/**
+ * Whether a batch that is not on the chain can no longer get there: well past its upper
+ * bound, and an order of it is still unspent or was spent by something else.
+ */
+async function cannotLand(engine: Engine, world: World, job: Job): Promise<boolean> {
+  const bound = job.validTo ?? msToSlot(job.data.deadline! - depositWindow(engine.script));
+  if (world.tipSlot <= bound + BATCH_GIVE_UP_SLOTS) return false;
+  const orders = job.data.orders ?? [];
+  const unspent = new Set(world.script.map(refOf));
+  if (orders.some((o) => unspent.has(o.ref))) return true;
+  for (const order of orders) {
+    const { txHash, index } = parseRef(order.ref);
+    const spentBy = (await engine.chain.transaction(txHash))?.outputs[index]?.consumedBy;
+    if (spentBy && spentBy !== job.txId) return true;
+  }
+  return false;
 }
 
 async function followDeposit(engine: Engine, world: World, job: Job): Promise<void> {
@@ -176,8 +216,7 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
         engine.store.saveJob(job);
         settleOrders(engine, job, 'batched');
       });
-    } else if (result.state === 'expired' || !job.cbor) {
-      // Also a rebuilt batch that was rolled back: there are no bytes to send again.
+    } else if (await cannotLand(engine, world, job)) {
       engine.store.atomic(() => {
         settleOrders(engine, job, 'waiting');
         close(engine, job, 'failed');
@@ -230,6 +269,8 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
   const consumer = await engine.chain.transaction(deposit.consumedBy);
   if (!consumer) return;
   if (isRecovery(consumer, commits)) {
+    // A recovery that a rollback undid would leave the money at the Hydra script.
+    if (!(await confirmed(engine, deposit.consumedBy))) return;
     const ours = engine.store.job(deposit.consumedBy);
     const refunded = ours?.data.refunded ?? (await markedRefunds(engine, deposit.consumedBy, consumer));
     for (const other of engine.store.openJobs('recover')) {
@@ -243,25 +284,41 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
   }
 }
 
+/** One job that fails must not stop the others. */
+async function alone(engine: Engine, job: Job, work: () => Promise<void>): Promise<void> {
+  try {
+    await work();
+    warn(engine, `job-${job.txId}`, null);
+  } catch (error) {
+    if (error instanceof ChainUnavailable) throw error;
+    warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${(error as Error).message.slice(0, 250)}`);
+  }
+}
+
 export async function followDeposits(engine: Engine, world: World): Promise<void> {
   for (const job of engine.store.openJobs('recover')) {
-    const result = await settle(engine, world, job);
     // Once on chain, the deposit's own job reads the outcome and closes this one.
-    if (result.state === 'expired') close(engine, job, 'failed');
+    await alone(engine, job, async () => {
+      if ((await settle(engine, world, job)).state === 'expired') close(engine, job, 'failed');
+    });
   }
-  for (const job of engine.store.openJobs('deposit')) await followDeposit(engine, world, job);
+  for (const job of engine.store.openJobs('deposit')) {
+    await alone(engine, job, () => followDeposit(engine, world, job));
+  }
 }
 
 /** Fees of deposits somebody else recovered: given back once, after looking at the chain. */
 export async function giveFeesBack(engine: Engine, world: World): Promise<void> {
   for (const job of engine.store.openJobs('fee-refund')) {
-    const result = await settle(engine, world, job);
-    if (result.state === 'onchain') {
-      engine.store.atomic(() => {
-        engine.store.paid(job.data.refunded ?? []);
-        close(engine, job, 'done');
-      });
-    } else if (result.state === 'expired') close(engine, job, 'failed');
+    await alone(engine, job, async () => {
+      const result = await settle(engine, world, job);
+      if (result.state === 'onchain' && (await confirmed(engine, job.txId))) {
+        engine.store.atomic(() => {
+          engine.store.paid(job.data.refunded ?? []);
+          close(engine, job, 'done');
+        });
+      } else if (result.state === 'expired') close(engine, job, 'failed');
+    });
   }
   if (engine.store.openJobs('fee-refund').length || !engine.store.debts().length) return;
   // A lost database may have sent a refund that is still on its way.
@@ -271,14 +328,31 @@ export async function giveFeesBack(engine: Engine, world: World): Promise<void> 
   for (const txId of history) {
     if ((await engine.chain.metadata(txId, FEE_REFUND_LABEL)) === null) continue;
     const tx = await engine.chain.transaction(txId);
-    if (tx) engine.store.paid(await markedRefunds(engine, txId, tx));
+    if (tx && (await confirmed(engine, txId))) engine.store.paid(await markedRefunds(engine, txId, tx));
     if (!engine.store.debts().length) return;
   }
-  const debts = engine.store.debts().slice(0, BATCH_SIZE);
+  // The smallest debts the wallet can pay: one too large must not hold back the rest.
+  const wallet = feeWallet(engine, world);
+  let free = wallet.funds.reduce((s, u) => s + u.lovelace, 0n) - 2_000_000n;
+  const debts = [];
+  for (const d of engine.store.debts().sort((a, b) => (a.fee < b.fee ? -1 : 1))) {
+    const cost = refundOutputs([{ ...parseRef(d.ref), address: d.address, fee: d.fee }], world.params)[0]!.lovelace;
+    if (cost > free || debts.length === BATCH_SIZE) break;
+    free -= cost;
+    debts.push(d);
+  }
+  warn(
+    engine,
+    'fee-debts',
+    debts.length < Math.min(BATCH_SIZE, engine.store.debts().length)
+      ? 'the fee wallet cannot give back every fee it owes; top it up'
+      : null,
+  );
+  if (!debts.length) return;
   const validTo = world.tipSlot + FEE_REFUND_VALID_SLOTS;
   const tx = buildFeeRefund({
     params: world.params,
-    wallet: feeWallet(engine, world),
+    wallet,
     refunds: debts.map((d) => ({ ...parseRef(d.ref), address: d.address, fee: d.fee })),
     validTo,
   });
@@ -321,10 +395,19 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     excluded: new Set([...busy, ...brokenOrders(engine)]),
   };
   const atScript = world.script.map((utxo) => ({ utxo, order: readOrder(utxo.datum) }));
-  const orders = selectDeposits(
+  const selected = selectDeposits(
     atScript.filter((o): o is OrderUtxo<DepositOrder> => o.order?.kind === 'deposit'),
     rules,
   );
+  // This batch's own fees may all have to be given back: they are counted before it is made.
+  let free = spendable - RECOVERY_FLOOR;
+  const orders = selected.filter((o) => {
+    const owed = refundOutputs([{ txHash: o.utxo.txHash, index: o.utxo.index, address: o.order.recipient, fee: o.order.fee }], params);
+    const cost = owed[0]?.lovelace ?? 0n;
+    if (cost > free) return false;
+    free -= cost;
+    return true;
+  });
   if (!orders.length) return;
   const pots = atScript
     .filter(
@@ -339,7 +422,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     .map((o) => o.utxo);
 
   const validFrom = world.tipSlot - BATCH_LOWER_MARGIN_SLOTS;
-  const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + BATCH_VALID_SLOTS;
+  const validTo = nowSlot(engine, world) + BATCH_VALID_SLOTS;
   const deadline = slotToMs(validTo) + depositWindow(engine.script);
   const wallet = feeWallet(engine, world);
   const taken = new Set(world.snapshot.map(refOf));
@@ -404,6 +487,76 @@ async function ordersOfBatch(
 }
 
 /**
+ * Gives a batch of this wallet that is on the chain a job again: reopens the one that was
+ * closed as failed, or reads it from the chain. With `finished`, also one the head has
+ * already taken, which only its players' orders tell of.
+ */
+export async function adoptBatch(engine: Engine, txId: string, { finished = false } = {}): Promise<void> {
+  const known = engine.store.job(txId);
+  if (known) {
+    if (known.kind !== 'deposit' || known.status !== 'failed') return;
+    known.status = 'open';
+    known.onChain = true;
+    engine.store.atomic(() => {
+      engine.store.saveJob(known);
+      settleOrders(engine, known, 'batched');
+    });
+    engine.log('warn', 'batch-reopened', { txId });
+    return;
+  }
+  const tx = await engine.chain.transaction(txId);
+  const output = tx?.outputs[0];
+  if (!tx || !output || output.address !== hydraAddress(engine)) return;
+  if (!tx.inputs.some((i) => i.address === engine.batcher.address)) return;
+  const deposit = readHydraDeposit(output.datum);
+  if (!deposit) return;
+
+  const consumer = output.consumedBy ? await engine.chain.transaction(output.consumedBy) : null;
+  if (output.consumedBy && !consumer) return;
+  if (consumer && !isRecovery(consumer, deposit.commits) && !finished) return;
+  const recovered = consumer && isRecovery(consumer, deposit.commits);
+  const refunded = recovered ? await markedRefunds(engine, output.consumedBy!, consumer) : [];
+
+  const orders = await ordersOfBatch(engine, tx, deposit.commits);
+  if (!orders) {
+    engine.log('error', 'rebuild-unreadable', { txId });
+    return;
+  }
+  if (!orders.length) return;
+  engine.store.atomic(() => {
+    for (const o of orders) {
+      engine.store.insertTransfer({
+        ref: o.ref,
+        txId: o.txId,
+        kind: 'deposit',
+        status: 'batched',
+        amount: BigInt(o.amount),
+        fee: BigInt(o.fee),
+        address: o.recipient,
+        owner: o.owner,
+        game: null,
+        seen: true,
+        unsignedCbor: null,
+        signedCbor: null,
+        validTo: null,
+      });
+    }
+    const job = engine.store.addJob({
+      txId,
+      kind: 'deposit',
+      cbor: '',
+      validTo: null,
+      data: { orders: orders.map(({ txId: _, ...o }) => o), deadline: deposit.deadline },
+    });
+    job.onChain = true;
+    engine.store.saveJob(job);
+    settleOrders(engine, job, 'batched');
+    if (recovered) returned(engine, job, refunded);
+  });
+  engine.log('info', 'rebuilt', { txId, orders: orders.length });
+}
+
+/**
  * For an empty database: the batches this wallet sent that are still on their way, and the
  * fees owed for deposits somebody else recovered.
  */
@@ -411,54 +564,7 @@ export async function rebuild(engine: Engine): Promise<void> {
   const history = await engine.chain.addressTransactions(engine.batcher.address, HISTORY_LIMIT);
   for (const txId of history) {
     holdsLease(engine);
-    if (engine.store.job(txId)) continue;
-    const tx = await engine.chain.transaction(txId);
-    const output = tx?.outputs[0];
-    if (!tx || !output || output.address !== hydraAddress(engine)) continue;
-    if (!tx.inputs.some((i) => i.address === engine.batcher.address)) continue;
-    const deposit = readHydraDeposit(output.datum);
-    if (!deposit) continue;
-
-    const consumer = output.consumedBy ? await engine.chain.transaction(output.consumedBy) : null;
-    if (output.consumedBy && (!consumer || !isRecovery(consumer, deposit.commits))) continue;
-    const refunded = consumer ? await markedRefunds(engine, output.consumedBy!, consumer) : [];
-
-    const orders = await ordersOfBatch(engine, tx, deposit.commits);
-    if (!orders) {
-      engine.log('error', 'rebuild-unreadable', { txId });
-      continue;
-    }
-    if (!orders.length) continue;
-    engine.store.atomic(() => {
-      for (const o of orders) {
-        engine.store.insertTransfer({
-          ref: o.ref,
-          txId: o.txId,
-          kind: 'deposit',
-          status: 'batched',
-          amount: BigInt(o.amount),
-          fee: BigInt(o.fee),
-          address: o.recipient,
-          owner: o.owner,
-          game: null,
-          seen: true,
-          unsignedCbor: null,
-          signedCbor: null,
-          validTo: null,
-        });
-      }
-      const job = engine.store.addJob({
-        txId,
-        kind: 'deposit',
-        cbor: '',
-        validTo: null,
-        data: { orders: orders.map(({ txId: _, ...o }) => o), deadline: deposit.deadline },
-      });
-      job.onChain = true;
-      engine.store.saveJob(job);
-      if (consumer) returned(engine, job, refunded);
-    });
-    engine.log('info', 'rebuilt', { txId, orders: orders.length });
+    await adoptBatch(engine, txId);
   }
   engine.store.setMeta('refunds_after', String(engine.now() + (FEE_REFUND_VALID_SLOTS + EXPIRY_MARGIN_SLOTS) * 1000));
   engine.store.setMeta('rebuilt_at', String(engine.now()));

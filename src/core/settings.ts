@@ -29,6 +29,8 @@ export interface CoreConfig {
   withdrawalRefillMs: number;
   /** A deposit the head has not taken this long after its activation is stalled. */
   depositStallMs: number;
+  /** Blocks on top of a transaction before its job is closed. */
+  confirmationBlocks: number;
   scriptReference?: string;
   dataDir: string;
   blueprintPath: string;

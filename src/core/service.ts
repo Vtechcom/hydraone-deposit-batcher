@@ -117,7 +117,7 @@ export class Service implements BatcherCore {
         finalized: new Set(),
         activated: new Map(),
         expired: new Set(),
-        decommitFinalizedAt: 0,
+        decommitted: new Set(),
         refused: new Map(),
       },
       broken: new Map(),
@@ -199,7 +199,8 @@ export class Service implements BatcherCore {
       try {
         const seen = await tick(this.engine);
         if (seen) this.#seen = seen;
-        this.#active = this.engine.store.lease(this.engine.holder, LEASE_MS);
+        // Not after `stop` released the lease.
+        if (!this.engine.stopping) this.#active = this.engine.store.lease(this.engine.holder, LEASE_MS);
       } catch (error) {
         this.engine.log('error', 'pass-failed', { reason: (error as Error).message.slice(0, 500) });
         this.engine.warnings.set('loop', { code: 'loop', message: (error as Error).message.slice(0, 300) });
@@ -217,7 +218,7 @@ export class Service implements BatcherCore {
     }
     else if (event.tag === 'DepositExpired') events.expired.add(event.depositTxId);
     else if (event.tag === 'CommitFinalized') events.finalized.add(event.depositTxId);
-    else if (event.tag === 'DecommitFinalized') events.decommitFinalizedAt = this.engine.now();
+    else if (event.tag === 'DecommitFinalized') event.txIds.forEach((id) => events.decommitted.add(id));
     else if (event.tag === 'DecommitInvalid') events.refused.set(event.txId, event.reason);
     this.#wakeUp();
   }
@@ -415,7 +416,9 @@ export class Service implements BatcherCore {
       if (order.kind === 'deposit') {
         validFrom = msToSlot(order.refundAfter) + 1;
         if (inHead || validFrom >= tip.slot) {
-          const when = new Date(order.refundAfter).toISOString();
+          // Anybody can write a datum with a time no date can hold.
+          const date = new Date(order.refundAfter);
+          const when = Number.isNaN(date.getTime()) ? 'a much later time' : date.toISOString();
           throw new BatcherError('NOT_REFUNDABLE', `This deposit can be taken back after ${when}.`);
         }
       }
@@ -500,7 +503,15 @@ export class Service implements BatcherCore {
     const { store } = this.engine;
     const waiting = store
       .transfersByStatus('submitted', 'waiting')
-      .filter((t) => t.kind === 'withdrawal' && t.owner === owner && !store.picked(t.ref)).length;
+      // Only what a batch could take: built here, or in the head. An order anybody wrote to L1
+      // under somebody else's key counts for nothing.
+      .filter(
+        (t) =>
+          t.kind === 'withdrawal' &&
+          t.owner === owner &&
+          (t.headSeen || t.unsignedCbor !== null) &&
+          !store.picked(t.ref),
+      ).length;
     if (store.picksSince(owner, this.#now() - WINDOW_MS) + waiting >= this.#settings.withdrawalsPerDay) {
       throw new BatcherError(
         'WITHDRAWAL_LIMIT',

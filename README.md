@@ -98,6 +98,7 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `WITHDRAWAL_BATCHES_BURST` | no | Withdrawal batches the head may make at once, 6. |
 | `WITHDRAWAL_BATCH_REFILL_SECONDS` | no | Seconds until it may make one more, 300. Orders that are on L1 are batched once per this period. |
 | `DEPOSIT_STALL_SECONDS` | no | A deposit batch the head has not taken this long after its activation is stalled, 600. It is followed to its end while the next one runs; with two stalled, deposits pause. |
+| `CONFIRMATION_BLOCKS` | no | Blocks on top of a transaction of the batcher before it is taken for settled, 3. |
 | `SCRIPT_REFERENCE` | no | `txHash#index` of the reference script. Without it the service publishes one itself from the fee wallet. |
 | `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` | no | The compiled validator and its parameters, `contracts/plutus.json` and `contracts/preprod.json`. |
 | `CONTROL_PLANE_KEY_ID`, `CONTROL_PLANE_SECRET` | HydraOne only | The key the HydraOne portal signs the admin API with (secret: at least 16 characters). Without them the admin API answers 404, and every game and origin may deposit. |

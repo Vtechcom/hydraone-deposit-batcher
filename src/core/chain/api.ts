@@ -20,6 +20,8 @@ export interface ChainApi {
   utxos(address: string): Promise<Utxo[]>;
   /** Null while the transaction is in no block. */
   transaction(txHash: string): Promise<TxOnChain | null>;
+  /** Blocks on top of the one holding the transaction, and that block's time; null if in none. */
+  inclusion(txHash: string): Promise<{ depth: number; time: number } | null>;
   /** Transactions that touched an address, newest first, at most `limit`. */
   addressTransactions(address: string, limit: number): Promise<string[]>;
   /** The metadata under `label`, or null. Byte strings read as `0x…`. */

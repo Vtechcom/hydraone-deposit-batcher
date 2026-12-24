@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { withdrawDatum } from '../src/core/contract.ts';
+import { txIdOf } from '../src/core/ledger.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
 import { ada, player, script, withdrawOrder, type Player } from './support.ts';
 import { World } from './world.ts';
@@ -96,7 +97,10 @@ describe('the budget of decommits', () => {
     await start({ withdrawalBurst: 1 });
     flood(3);
     const decommit = world.head.decommit.bind(world.head);
-    world.head.decommit = async () => ({ ok: false, reason: 'DecommitTxInvalid' });
+    world.head.decommit = async (cbor) => {
+      world.service.onHeadEvent({ tag: 'DecommitInvalid', txId: txIdOf(cbor), reason: 'DecommitTxInvalid' });
+      return { ok: false, reason: '"Decommit invalid"' };
+    };
     await world.run(1, 10);
     world.head.decommit = decommit;
     // Past the upper bound of the refused batch, well within one refill period.

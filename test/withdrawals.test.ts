@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { withdrawDatum } from '../src/core/contract.ts';
+import { txIdOf } from '../src/core/ledger.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
 import { ada, batcher, script, signer, withdrawOrder, type Player } from './support.ts';
 import { World } from './world.ts';
@@ -175,7 +176,7 @@ describe('a head that closed', () => {
     world.head.close();
     await world.run(1);
     world.head.fanout();
-    await world.run(3);
+    await world.run(6);
     expect(balance(who) - before).toBeGreaterThanOrEqual(ada(4));
     expect(await world.status(id)).toBe('done');
     expect(world.chain.unspent(script.address).filter((u) => u.lovelace === ada(3))).toHaveLength(1);
@@ -191,7 +192,7 @@ describe('the names of a batch', () => {
     await world.service.pass();
     const first = world.jobs('deposit')[0]!.data.orders![0]!.head!;
     world.chain.dropping = false;
-    await world.run(1, 200);
+    await world.run(1, 400);
     await world.run(2);
     const job = world.jobs('deposit')[0]!;
     const second = job.data.orders![0]!.head!;
@@ -253,7 +254,8 @@ describe('a decommit the node refuses', () => {
     const seen: string[] = [];
     world.head.decommit = async (cbor) => {
       seen.push(cbor);
-      return { ok: false, reason: 'DepositInFlight' };
+      world.service.onHeadEvent({ tag: 'DecommitInvalid', txId: txIdOf(cbor), reason: 'DepositInFlight' });
+      return { ok: false, reason: '"Decommit invalid"' };
     };
     return { seen, restore: () => (world.head.decommit = decommit) };
   };

@@ -19,6 +19,8 @@ export interface TransferRow {
   game: string | null;
   /** The order was seen at the script. */
   seen: boolean;
+  /** A withdrawal order that was seen in the head: only such a one is rewarded. */
+  headSeen: boolean;
   createdAt: number;
   updatedAt: number;
   unsignedCbor: string | null;
@@ -56,6 +58,10 @@ export interface JobData {
   accepted?: boolean;
   /** Head withdrawal: the node refused it, and may have shown it to its clients. */
   refused?: boolean;
+  /** Head withdrawal: gone from the head and no payout found on L1; it no longer holds others back. */
+  unproven?: boolean;
+  /** Head withdrawal: when L1 was last searched for the payout. */
+  searchedAt?: number;
 }
 
 export interface Job {
@@ -98,6 +104,7 @@ CREATE TABLE IF NOT EXISTS lease (id INTEGER PRIMARY KEY CHECK (id = 1), holder 
 CREATE TABLE IF NOT EXISTS transfers (
   ref TEXT PRIMARY KEY, tx_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, amount TEXT NOT NULL,
   fee TEXT NOT NULL, address TEXT NOT NULL, owner TEXT NOT NULL, game TEXT, seen INTEGER NOT NULL,
+  head_seen INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, unsigned_cbor TEXT, signed_cbor TEXT, valid_to INTEGER);
 CREATE INDEX IF NOT EXISTS transfers_tx ON transfers (tx_id);
 CREATE INDEX IF NOT EXISTS transfers_address ON transfers (address, created_at);
@@ -129,6 +136,7 @@ const transferRow = (r: Row): TransferRow => ({
   owner: r['owner'] as string,
   game: r['game'] as string | null,
   seen: r['seen'] === 1,
+  headSeen: r['head_seen'] === 1,
   createdAt: Number(r['created_at']),
   updatedAt: Number(r['updated_at']),
   unsignedCbor: r['unsigned_cbor'] as string | null,
@@ -227,13 +235,13 @@ export class Store {
 
   // ---- transfers -------------------------------------------------------------------------
 
-  insertTransfer(t: Omit<TransferRow, 'createdAt' | 'updatedAt'>): void {
+  insertTransfer(t: Omit<TransferRow, 'createdAt' | 'updatedAt' | 'headSeen'> & { headSeen?: boolean }): void {
     const now = this.#now();
     this.#db
       .prepare(
         `INSERT OR IGNORE INTO transfers (ref, tx_id, kind, status, amount, fee, address, owner, game, seen,
-           created_at, updated_at, unsigned_cbor, signed_cbor, valid_to)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           created_at, updated_at, unsigned_cbor, signed_cbor, valid_to, head_seen)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         t.ref,
@@ -251,7 +259,12 @@ export class Store {
         t.unsignedCbor,
         t.signedCbor,
         t.validTo,
+        t.headSeen ? 1 : 0,
       );
+  }
+
+  seenInHead(ref: string): void {
+    this.#db.prepare('UPDATE transfers SET head_seen = 1 WHERE ref = ?').run(ref);
   }
 
   /** `done` also leaves the event for the webhook, once per transaction and kind. */
@@ -265,7 +278,9 @@ export class Store {
     this.#db
       .prepare('UPDATE transfers SET status = ?, seen = ?, signed_cbor = ?, updated_at = ? WHERE ref = ?')
       .run(status, seen ? 1 : 0, signed, now, ref);
-    if (status === 'done') {
+    // A withdrawal is rewarded only if its money was in the head: an order written
+    // straight to L1 is paid back and reported to nobody.
+    if (status === 'done' && (t.kind === 'deposit' || t.headSeen)) {
       this.#db
         .prepare(
           `INSERT OR IGNORE INTO events (type, tx_hash, address, amount, game, occurred_at) VALUES (?, ?, ?, ?, ?, ?)`,

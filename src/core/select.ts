@@ -50,7 +50,9 @@ export const depositEligible = (o: OrderUtxo<DepositOrder>, rules: DepositRules)
   ownsRecipient(o.order) &&
   o.order.operator === rules.operator &&
   o.order.headId === rules.headId &&
+  // The published fee, or one published before it was lowered.
   o.order.fee >= rules.fee &&
+  o.order.fee <= 2n * rules.fee &&
   o.utxo.lovelace - o.order.fee >= MIN_DEPOSIT &&
   o.order.refundAfter - rules.now >= REFUND_MARGIN_MS;
 

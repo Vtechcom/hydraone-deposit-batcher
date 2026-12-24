@@ -46,14 +46,15 @@ export function buildRecovery(input: {
   const back = input.commits.map((c) => ({ address: c.recipient.bech32, lovelace: c.lovelace }));
   const fees = refundOutputs(input.refunds, params);
   const owed = fees.reduce((s, o) => s + o.lovelace, 0n);
-  const funds = selectFunds(wallet.funds, owed + 2_000_000n, 1_000_000n);
+  // Little beyond the fees themselves: a nearly empty wallet must still recover.
+  const funds = selectFunds(wallet.funds, owed + 1_000_000n, 1_000_000n);
   return build({
     inputs: [{ ...input.deposit, redeemer: hydraRecover(input.commits.length) }, ...funds],
     // The deposit validator checks the first outputs only, so the fees follow them.
     outputs: [...back, ...fees],
     change: wallet.address,
     scripts: [input.hydraScript],
-    collateral: selectCollateral(wallet.funds, funds),
+    collateral: selectCollateral(wallet.funds, funds, 2_000_000n),
     collateralReturn: wallet.address,
     signatures: 1,
     validFrom: input.validFrom,

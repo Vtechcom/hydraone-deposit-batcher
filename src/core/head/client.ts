@@ -28,8 +28,10 @@ interface NodeMessage {
   depositTxId?: string;
   decommitTx?: { cborHex?: string; txId?: string };
   decommitInvalidReason?: { tag?: string };
+  distributedUTxO?: Record<string, unknown>;
 }
 
+const DECOMMIT_WAIT_MS = 5000;
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 
@@ -160,7 +162,7 @@ export function createHeadClient(options: HeadOptions): HeadApi {
     ) {
       listener({ tag, depositTxId: message.depositTxId });
     } else if (tag === 'DecommitFinalized') {
-      listener({ tag });
+      listener({ tag, txIds: [...new Set(Object.keys(message.distributedUTxO ?? {}).map((ref) => ref.slice(0, 64)))] });
     } else if (tag === 'DecommitInvalid') {
       const tx = message.decommitTx;
       const txId = tx?.txId ?? (tx?.cborHex ? txIdOf(tx.cborHex) : '');
@@ -199,16 +201,18 @@ export function createHeadClient(options: HeadOptions): HeadApi {
     current.onerror = () => {};
   }
 
-  async function request(path: string, body?: unknown): Promise<{ status: number; text: string }> {
+  /** `waitMs`: give up waiting for the answer then, and say nothing came (null). */
+  async function request(path: string, body?: unknown, waitMs?: number): Promise<{ status: number; text: string }> {
     try {
       const response = await fetch(base + path, {
         headers: { 'x-api-key': options.token, ...(body !== undefined && { 'content-type': 'application/json' }) },
         ...(body !== undefined && { method: 'POST', body: JSON.stringify(body) }),
         redirect: 'error',
-        signal: AbortSignal.timeout(timeout),
+        signal: AbortSignal.timeout(waitMs ?? timeout),
       });
       return { status: response.status, text: await response.text() };
-    } catch {
+    } catch (error) {
+      if (waitMs !== undefined && (error as Error).name === 'TimeoutError') return { status: 0, text: '' };
       throw new HeadUnavailable(`the head did not answer ${path}`);
     }
   }
@@ -216,12 +220,19 @@ export function createHeadClient(options: HeadOptions): HeadApi {
   async function read<T>(path: string): Promise<T> {
     const { status, text } = await request(path);
     if (status !== 200) throw new HeadUnavailable(`the head answered ${status} to ${path}`);
-    return JSON.parse(text) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // A waiting page of a proxy in front of the node.
+      throw new HeadUnavailable(`the head answered ${path} with something that is not JSON`);
+    }
   }
 
-  async function command(path: string, cborHex: string): Promise<HeadAnswer> {
+  async function command(path: string, cborHex: string, waitMs?: number): Promise<HeadAnswer> {
     const envelope = { type: 'Tx ConwayEra', description: '', cborHex, txId: txIdOf(cborHex) };
-    const { status, text } = await request(path, envelope);
+    const { status, text } = await request(path, envelope, waitMs);
+    // The node holds `/decommit` until the money is on L1; the events tell the rest.
+    if (status === 0) return { ok: false, reason: 'no answer yet' };
     if (status === 200 || status === 202) {
       // Some answers come back with 200 and the refusal in the body.
       return /Invalid|Rejected|InFlight/.test(text) ? { ok: false, reason: text.slice(0, 600) } : { ok: true };
@@ -247,6 +258,6 @@ export function createHeadClient(options: HeadOptions): HeadApi {
     params: async () => parseParams(await read<Record<string, unknown>>('/protocol-parameters')),
     pendingDeposits: () => read<string[]>('/commits'),
     submit: (cbor) => command('/transaction', cbor),
-    decommit: (cbor) => command('/decommit', cbor),
+    decommit: (cbor) => command('/decommit', cbor, DECOMMIT_WAIT_MS),
   };
 }

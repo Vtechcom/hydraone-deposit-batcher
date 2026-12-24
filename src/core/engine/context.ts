@@ -7,7 +7,7 @@ import type { BatcherScript } from '../contract.ts';
 import type { HeadApi, HeadState } from '../head/api.ts';
 import type { Signer } from '../keys.ts';
 import { ScriptFailed } from '../evaluate.ts';
-import { C, isSpendableFunds, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
+import { C, isSpendableFunds, msToSlot, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
 import type { Job, Store } from '../store.ts';
 import { TxTooLarge } from '../tx/build.ts';
 import { refundOutputs } from '../tx/recover.ts';
@@ -30,6 +30,8 @@ export interface EngineSettings {
   withdrawalRefillMs: number;
   /** A deposit the head has not taken this long after its activation is stalled. */
   depositStallMs: number;
+  /** Blocks on top of a transaction before its job is closed: a rollback can still undo it. */
+  confirmationBlocks: number;
   /** Overrides where the reference script is looked for. */
   scriptReference?: string;
 }
@@ -39,8 +41,8 @@ export interface HeadEvents {
   /** When the node first said each deposit is active. */
   activated: Map<string, number>;
   expired: Set<string>;
-  /** When the node last said a decommit is done. */
-  decommitFinalizedAt: number;
+  /** Transactions in the head whose payouts the node says are on L1. */
+  decommitted: Set<string>;
   /** Refusals by transaction id. */
   refused: Map<string, string>;
 }
@@ -133,12 +135,26 @@ export const nodeWalletLow = (engine: Engine): boolean =>
  */
 export function busyOnL1(engine: Engine, script: readonly Utxo[]): boolean {
   const { store } = engine;
-  if (store.openJobs().length || store.debts().length || store.sentCancels().some((c) => !c.inHead)) return true;
+  // A withdrawal whose payout is only searched for now and then does not count.
+  if (store.openJobs().some((j) => !j.data.unproven) || store.debts().length || store.sentCancels().some((c) => !c.inHead)) return true;
   const atScript = new Set(script.map(refOf));
   return store
     .transfersByStatus('submitted', 'waiting', 'batched')
     .some((t) => t.kind === 'deposit' || atScript.has(t.ref));
 }
+
+/** Deep enough that a rollback is not expected to undo it. */
+export async function confirmed(engine: Engine, txId: string): Promise<boolean> {
+  const inclusion = await engine.chain.inclusion(txId);
+  return inclusion !== null && inclusion.depth >= engine.settings.confirmationBlocks;
+}
+
+/** How far the clock may run ahead of the latest block and still set a validity bound. */
+const CLOCK_AHEAD_SLOTS = 120;
+
+/** The slot validity bounds count from: the clock, but never far past the chain. */
+export const nowSlot = (engine: Engine, world: World): number =>
+  Math.max(world.tipSlot, Math.min(msToSlot(engine.now()), world.tipSlot + CLOCK_AHEAD_SLOTS));
 
 export const RESEND_MS = 30_000;
 /** How far past its upper bound a transaction must be, unseen, before it is given up. */

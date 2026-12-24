@@ -2,8 +2,10 @@
 // when the head closed. The head takes one thing at a time (spec §3.1, §6).
 
 import type { WithdrawOrder } from '../../ports.ts';
+import { enterpriseAddress } from '../address.ts';
+import { ChainUnavailable } from '../chain/api.ts';
 import { readOrder } from '../contract.ts';
-import { msToSlot, refOf, type Utxo } from '../ledger.ts';
+import { refOf, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE, selectWithdrawals, WINDOW_MS, type WithdrawalRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
 import { buildHeadWithdraw, buildL1Withdraw, type OrderUtxo } from '../tx/batch.ts';
@@ -13,20 +15,29 @@ import {
   brokenOrders,
   buildWhatFits,
   close,
+  confirmed,
   EXPIRY_MARGIN_SLOTS,
   feeWallet,
   holdsLease,
   inFlight,
+  nowSlot,
   RESEND_MS,
+  reservedLovelace,
   send,
   settle,
+  spendableLovelace,
   warn,
   type Engine,
   type World,
 } from './context.ts';
 
-/** A finalization missed, as after a restart: the orders have been gone this long. */
-const DECOMMIT_GRACE_MS = 5 * 60 * 1000;
+/** With no word from the node this long after sending, L1 is searched for the payout. */
+const SEARCH_AFTER_MS = 2 * 60 * 1000;
+const SEARCH_EVERY_MS = 60 * 1000;
+/** With no payout found this long, the batch stops holding the next one back. */
+const UNPROVEN_AFTER_MS = 10 * 60 * 1000;
+/** What an L1 withdrawal may cost the fee wallet. */
+const L1_COST = 2_000_000n;
 /** The upper bound of a withdrawal batch, on L1 and in the head. */
 const WITHDRAW_VALID_SLOTS = 60;
 
@@ -71,71 +82,134 @@ function released(engine: Engine, job: Job, present: ReadonlySet<string>): void 
   engine.events.refused.delete(job.txId);
 }
 
-/** Sends a stored decommit; whether the node took or refused it is kept with it. */
+/**
+ * Sends a stored decommit. The answer can only say that the node took it: a refusal in the
+ * HTTP body may be of anybody's request, so it is believed only from the node's event that
+ * names this transaction.
+ */
 async function decommit(engine: Engine, job: Job): Promise<void> {
   if (!holdsLease(engine)) return;
   // Stored as sent before the request: a restart then knows the node may have it.
   job.sentAt = engine.now();
   engine.store.saveJob(job);
   const answer = await engine.head.decommit(job.cbor);
+  // Another process may have taken over while this one waited.
+  if (!holdsLease(engine)) return;
   engine.log('info', 'decommit', { txId: job.txId, ok: answer.ok ? 1 : 0 });
-  if (answer.ok || /AlreadyInFlight/.test(answer.reason)) job.data.accepted = true;
-  else job.data.refused = true;
+  if (answer.ok) job.data.accepted = true;
   engine.store.saveJob(job);
 }
 
 /** Past its upper bound, with a margin: the head can no longer apply it, nor anybody replay it. */
 const lapsed = (world: World, job: Job): boolean => world.tipSlot > job.validTo! + EXPIRY_MARGIN_SLOTS;
 
-async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Promise<void> {
-  if (world.head.status === 'Unreachable') return;
-  if (world.head.status !== 'Open') {
-    // What was not paid out comes to L1 with the fanout and is paid there.
-    for (const o of job.data.orders ?? []) engine.store.setStatus(o.ref, 'waiting');
-    return close(engine, job, 'failed');
+/**
+ * The payout on L1: a transaction the node's wallet paid for, made after the batch was
+ * built, that pays every order of it.
+ */
+async function paidOnChain(engine: Engine, world: World, job: Job): Promise<boolean> {
+  const key = world.head.nodeKeyHash;
+  const orders = job.data.orders ?? [];
+  if (!key || !orders.length) return false;
+  const node = enterpriseAddress(key);
+  for (const txId of await engine.chain.addressTransactions(orders[0]!.recipient, 20)) {
+    const at = await engine.chain.inclusion(txId);
+    if (!at) continue;
+    if (at.time < job.createdAt - 10_000) break;
+    const tx = await engine.chain.transaction(txId);
+    if (!tx?.inputs.some((i) => i.address === node)) continue;
+    const outputs = [...tx.outputs];
+    const every = orders.every((o) => {
+      const i = outputs.findIndex((x) => x.address === o.recipient && x.lovelace === BigInt(o.amount));
+      if (i >= 0) outputs.splice(i, 1);
+      return i >= 0;
+    });
+    if (every) return true;
   }
-  if (!world.snapshot) return;
-  const present = new Set(world.snapshot.map(refOf));
-  const total = job.data.orders?.length ?? 0;
-  const left = (job.data.orders ?? []).filter((o) => present.has(o.ref)).length;
-  const finalized = job.sentAt !== null && engine.events.decommitFinalizedAt > job.sentAt;
+  return false;
+}
+
+/**
+ * A withdrawal is paid when the money is seen on L1, and only then reported. Gone from the
+ * head is not enough: the node drops an order from its snapshot before it pays, and its
+ * owner can take it back.
+ */
+async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Promise<void> {
+  if (engine.events.decommitted.delete(job.txId)) return paidOut(engine, job);
+  if (world.head.status === 'Unreachable') return;
+  const open = world.head.status === 'Open';
+  if (open && !world.snapshot) return;
+  const orders = job.data.orders ?? [];
   const refusal = engine.events.refused.get(job.txId);
   engine.events.refused.delete(job.txId);
   if (refusal !== undefined && !/AlreadyInFlight/.test(refusal)) {
     job.data.refused = true;
     engine.store.saveJob(job);
   }
-  const refused = job.data.refused === true && job.data.accepted !== true;
+  const since = engine.now() - (job.sentAt ?? job.createdAt);
 
-  if (left === 0) {
-    if (finalized) return paidOut(engine, job);
-    // Refused, and the orders gone all the same: somebody sent the signed transaction as an
-    // ordinary one in the head, which pays the players there.
-    if (refused) {
-      if (lapsed(world, job)) released(engine, job, present);
-      return;
+  if (open) {
+    const present = new Set(world.snapshot!.map(refOf));
+    const left = orders.filter((o) => present.has(o.ref)).length;
+    if (!job.data.unproven) {
+      if (left === orders.length) {
+        // A refused one is out in the open until it lapses; only then are the orders free.
+        if (lapsed(world, job)) return released(engine, job, present);
+        const unanswered = !job.data.accepted && !job.data.refused;
+        if (unanswered && since >= RESEND_MS && !headBusy(engine, world.pendingDeposits ?? [])) {
+          await decommit(engine, job);
+        }
+        return;
+      }
+      // An order was taken back by its owner: this transaction can no longer apply.
+      if (left > 0) return released(engine, job, present);
     }
-    // Gone from the snapshot: paid out once the node says the money is on L1.
-    if (engine.now() - (job.sentAt ?? job.createdAt) > DECOMMIT_GRACE_MS) paidOut(engine, job);
-    return;
+  } else if (orders.every((o) => engine.store.transferByRef(o.ref) === null)) {
+    // The fanout carried the orders to L1 under new references: they are paid there.
+    return close(engine, job, 'failed');
   }
-  // An order was taken back by its owner: this transaction can no longer apply.
-  if (left < total) return released(engine, job, present);
-  // A refused one is out in the open until it lapses; only then are the orders free.
-  if (lapsed(world, job)) return released(engine, job, present);
 
-  const unanswered = !job.data.accepted && !job.data.refused;
-  if (unanswered && engine.now() - (job.sentAt ?? 0) >= RESEND_MS && !headBusy(engine, world.pendingDeposits ?? [])) {
-    await decommit(engine, job);
+  // Gone from the head, or the head closed: only L1 says whether it was paid.
+  if (open && since < SEARCH_AFTER_MS) return;
+  const every = job.data.unproven ? UNPROVEN_AFTER_MS : SEARCH_EVERY_MS;
+  if (job.data.searchedAt !== undefined && engine.now() - job.data.searchedAt < every) return;
+  job.data.searchedAt = engine.now();
+  engine.store.saveJob(job);
+  if (await paidOnChain(engine, world, job)) return paidOut(engine, job);
+  // Not on L1, and the money is back with its owner in the head: taken back.
+  const back = orders.every(
+    (o) =>
+      engine.store.cancelOf(o.ref) !== null ||
+      world.snapshot?.some((u) => u.address === o.recipient && u.lovelace === BigInt(o.amount) && !u.datum),
+  );
+  if (open && back && lapsed(world, job) && (job.data.refused || since >= UNPROVEN_AFTER_MS)) {
+    return released(engine, job, new Set());
+  }
+  if (since >= UNPROVEN_AFTER_MS && !job.data.unproven) {
+    job.data.unproven = true;
+    engine.store.saveJob(job);
   }
 }
 
 export async function followWithdrawals(engine: Engine, world: World): Promise<void> {
-  for (const job of engine.store.openJobs('withdraw-head')) await followHeadWithdrawal(engine, world, job);
-  for (const job of engine.store.openJobs('withdraw-l1')) {
-    const result = await settle(engine, world, job);
-    if (result.state === 'onchain') paidOut(engine, job);
-    else if (result.state === 'expired') released(engine, job, new Set((job.data.orders ?? []).map((o) => o.ref)));
+  for (const job of engine.store.openJobs('withdraw-head', 'withdraw-l1')) {
+    try {
+      if (job.kind === 'withdraw-head') {
+        await followHeadWithdrawal(engine, world, job);
+      } else {
+        const result = await settle(engine, world, job);
+        if (result.state === 'onchain') {
+          if (await confirmed(engine, job.txId)) paidOut(engine, job);
+        } else if (result.state === 'expired') {
+          released(engine, job, new Set((job.data.orders ?? []).map((o) => o.ref)));
+        }
+      }
+      warn(engine, `job-${job.txId}`, null);
+    } catch (error) {
+      // One job that fails must not stop the others.
+      if (error instanceof ChainUnavailable) throw error;
+      warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${(error as Error).message.slice(0, 250)}`);
+    }
   }
 }
 
@@ -150,7 +224,8 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   const { head, snapshot } = world;
   if (head.status !== 'Open' || !head.synced || !snapshot) return;
   if (!world.pendingDeposits || !world.headParams) return;
-  if (engine.store.openJobs('withdraw-head').length || headBusy(engine, world.pendingDeposits)) return;
+  if (engine.store.openJobs('withdraw-head').some((j) => !j.data.unproven)) return;
+  if (headBusy(engine, world.pendingDeposits)) return;
   const waiting = withdrawOrders(snapshot.filter((u) => u.address === engine.script.address));
   const budget = available(engine, 'decommit');
   warn(
@@ -186,7 +261,7 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   warn(engine, 'head-collateral', null);
 
   const params = world.headParams;
-  const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + WITHDRAW_VALID_SLOTS;
+  const validTo = nowSlot(engine, world) + WITHDRAW_VALID_SLOTS;
   const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildHeadWithdraw({ script: engine.script, params, batcher: engine.batcher.keyHash, orders, collateral, validTo }),
   );
@@ -213,11 +288,24 @@ export async function startL1Withdrawal(engine: Engine, world: World, referenceS
   if (engine.store.openJobs('withdraw-l1').length || available(engine, 'l1') < 1) return;
   const excluded = inFlight(engine);
   for (const cancel of engine.store.sentCancels()) excluded.add(cancel.ref);
-  const chosen = selectWithdrawals(withdrawOrders(world.script), rules(engine, world, excluded));
-  if (!chosen.length) return;
+  // While the head may be open, only an order that was in it is paid here: anybody can
+  // write one straight to L1, and paying costs the fee wallet.
+  const over = world.head.status !== 'Open' && world.head.status !== 'Unreachable';
+  const payable = withdrawOrders(world.script).filter(
+    (o) => over || engine.store.transferByRef(refOf(o.utxo))?.headSeen,
+  );
+  const chosen = selectWithdrawals(payable, rules(engine, world, excluded));
+  // Never out of what is owed to players.
+  const short = spendableLovelace(world) - reservedLovelace(engine, world.params) < L1_COST;
+  warn(
+    engine,
+    'l1-withdrawals-held',
+    chosen.length && short ? 'withdrawals on L1 wait: the fee wallet holds only what is owed to players' : null,
+  );
+  if (!chosen.length || short) return;
   const wallet = feeWallet(engine, world);
   if (!wallet.funds.length) return;
-  const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + WITHDRAW_VALID_SLOTS;
+  const validTo = nowSlot(engine, world) + WITHDRAW_VALID_SLOTS;
   const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildL1Withdraw({ referenceScript, params: world.params, wallet, orders, validTo }),
   );
