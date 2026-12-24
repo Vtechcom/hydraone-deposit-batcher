@@ -24,6 +24,7 @@ import { enterpriseAddress, parseWalletAddress, walletBech32 } from './address.t
 import { ChainUnavailable, SubmitRejected, type ChainApi } from './chain/api.ts';
 import { readOrder, withdrawDatum, type BatcherScript } from './contract.ts';
 import { depositTiming, inputsOf, LEASE_MS, type Engine, type EngineSettings, type Log } from './engine/context.ts';
+import { msUntil } from './engine/budget.ts';
 import { headBusy } from './engine/deposits.ts';
 import { refundAddress } from './engine/players.ts';
 import { tick, type Seen } from './engine/tick.ts';
@@ -256,9 +257,20 @@ export class Service implements BatcherCore {
       maxDeposit: this.#settings.maxDeposit,
       minWithdrawal: await this.#reach(async () => smallestWithdrawal((await this.engine.chain.params()).coinsPerUtxoByte)),
       depositWaitSeconds: DEPOSIT_BASE_SECONDS + BATCH_CYCLE_SECONDS * (inFlight + Math.floor(waiting / BATCH_SIZE)),
-      withdrawalWaitSeconds: headBusy(this.engine) ? WITHDRAWAL_BEHIND_DEPOSIT_SECONDS : WITHDRAWAL_SECONDS,
+      withdrawalWaitSeconds: this.#withdrawalWait(),
       paused: this.#paused(),
     };
+  }
+
+  /** The batch this one would be in, and when the budget of the head allows it. */
+  #withdrawalWait(): number {
+    const queued = this.engine.store
+      .transfersByStatus('submitted', 'waiting')
+      .filter((t) => t.kind === 'withdrawal').length;
+    const batches = Math.ceil((queued + 1) / BATCH_SIZE);
+    const paid = headBusy(this.engine) ? WITHDRAWAL_BEHIND_DEPOSIT_SECONDS : WITHDRAWAL_SECONDS;
+    const turn = Math.max(msUntil(this.engine, 'decommit', batches) / 1000, (batches - 1) * WITHDRAWAL_SECONDS);
+    return Math.ceil(turn) + paid;
   }
 
   #now(): number {

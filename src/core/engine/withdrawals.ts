@@ -4,9 +4,10 @@
 import type { WithdrawOrder } from '../../ports.ts';
 import { readOrder } from '../contract.ts';
 import { msToSlot, refOf, type Utxo } from '../ledger.ts';
-import { selectWithdrawals, WINDOW_MS, type WithdrawalRules } from '../select.ts';
+import { BATCH_SIZE, selectWithdrawals, WINDOW_MS, type WithdrawalRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
 import { buildHeadWithdraw, buildL1Withdraw, type OrderUtxo } from '../tx/batch.ts';
+import { available, giveBack, spend } from './budget.ts';
 import { headBusy } from './deposits.ts';
 import {
   brokenOrders,
@@ -55,9 +56,13 @@ function paidOut(engine: Engine, job: Job): void {
   engine.events.refused.delete(job.txId);
 }
 
-/** The orders go back to waiting; those their owner took back are cancelled. */
+/**
+ * For a batch that was not paid out: the orders go back to waiting, those their owner took
+ * back are cancelled, and the batch does not count against the budget.
+ */
 function released(engine: Engine, job: Job, present: ReadonlySet<string>): void {
   engine.store.atomic(() => {
+    giveBack(engine, job.kind === 'withdraw-l1' ? 'l1' : 'decommit');
     for (const o of job.data.orders ?? []) {
       engine.store.setStatus(o.ref, present.has(o.ref) ? 'waiting' : 'cancelled', { seen: true });
     }
@@ -142,16 +147,27 @@ const rules = (engine: Engine, world: World, excluded: Set<string>): WithdrawalR
   batcher: engine.batcher.keyHash,
   coinsPerUtxoByte: world.params.coinsPerUtxoByte,
   excluded: new Set([...excluded, ...brokenOrders(engine)]),
+  since: (ref) => engine.store.transferByRef(ref)?.createdAt ?? engine.now(),
 });
 
 export async function startHeadWithdrawal(engine: Engine, world: World): Promise<void> {
   const { head, snapshot } = world;
   if (head.status !== 'Open' || !head.synced || !snapshot) return;
   if (engine.store.openJobs('withdraw-head').length || headBusy(engine)) return;
+  const waiting = withdrawOrders(snapshot.filter((u) => u.address === engine.script.address));
+  const budget = available(engine, 'decommit');
+  warn(
+    engine,
+    'withdrawal-queue',
+    budget < 1 && waiting.length > BATCH_SIZE
+      ? `${waiting.length} withdrawals are waiting; the head's budget of decommits is used up`
+      : null,
+  );
+  if (budget < 1) return;
 
   const excluded = new Set(engine.store.sentCancels().map((c) => c.ref));
   const now = engine.now();
-  const chosen = selectWithdrawals(withdrawOrders(snapshot.filter((u) => u.address === engine.script.address)), {
+  const chosen = selectWithdrawals(waiting, {
     ...rules(engine, world, excluded),
     // Anybody can write an order into the head, so the limit is applied here too.
     quota: (owner) => engine.settings.withdrawalsPerDay - engine.store.picksSince(owner, now - WINDOW_MS),
@@ -179,6 +195,7 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   if (!built || !holdsLease(engine)) return;
   const orders = jobOrders(built.used);
   const job = engine.store.atomic(() => {
+    spend(engine, 'decommit');
     for (const o of orders) {
       engine.store.pick(o.ref, o.owner);
       engine.store.setStatus(o.ref, 'batched', { seen: true });
@@ -200,7 +217,7 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
 }
 
 export async function startL1Withdrawal(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
-  if (engine.store.openJobs('withdraw-l1').length) return;
+  if (engine.store.openJobs('withdraw-l1').length || available(engine, 'l1') < 1) return;
   const excluded = inFlight(engine);
   for (const cancel of engine.store.sentCancels()) excluded.add(cancel.ref);
   const chosen = selectWithdrawals(withdrawOrders(world.script), rules(engine, world, excluded));
@@ -214,6 +231,7 @@ export async function startL1Withdrawal(engine: Engine, world: World, referenceS
   if (!built || !holdsLease(engine)) return;
   const orders = jobOrders(built.used);
   const job = engine.store.atomic(() => {
+    spend(engine, 'l1');
     for (const o of orders) engine.store.setStatus(o.ref, 'batched', { seen: true });
     return engine.store.addJob({
       txId: built.tx.txId,

@@ -333,11 +333,14 @@ export class Store {
 
   // ---- jobs ------------------------------------------------------------------------------
 
-  /** Stores a signed transaction. Call before sending it. */
+  /**
+   * Stores a signed transaction. Call before sending it. Work that failed and is built again
+   * can come out byte for byte the same, and then starts over.
+   */
   addJob(job: Pick<Job, 'txId' | 'kind' | 'cbor' | 'validTo' | 'data'>): Job {
     this.#db
       .prepare(
-        `INSERT INTO jobs (tx_id, kind, cbor, status, on_chain, valid_to, created_at, sent_at, data)
+        `INSERT OR REPLACE INTO jobs (tx_id, kind, cbor, status, on_chain, valid_to, created_at, sent_at, data)
          VALUES (?, ?, ?, 'open', 0, ?, ?, NULL, ?)`,
       )
       .run(job.txId, job.kind, job.cbor, job.validTo, this.#now(), JSON.stringify(job.data));

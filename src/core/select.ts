@@ -73,6 +73,8 @@ export interface WithdrawalRules {
   quota?: (owner: string) => number;
   /** True for an order that was counted before. */
   counted?: (ref: string) => boolean;
+  /** When an order was first seen. */
+  since?: (ref: string) => number;
   size?: number;
 }
 
@@ -84,16 +86,27 @@ export const withdrawalEligible = (o: OrderUtxo<WithdrawOrder>, rules: Withdrawa
   // A payout below the ledger's minimum would make the whole batch invalid on L1.
   o.utxo.lovelace >= minAda({ address: o.order.recipient }, rules.coinsPerUtxoByte);
 
-/** Orders over the owner's daily limit wait, and do not take anybody else's place. */
+/**
+ * Owners with the fewest orders waiting come first, then the oldest order, so that one flood
+ * does not push others back. Orders over the owner's daily limit wait, and do not take
+ * anybody else's place.
+ */
 export function selectWithdrawals(
   orders: OrderUtxo<WithdrawOrder>[],
   rules: WithdrawalRules,
 ): OrderUtxo<WithdrawOrder>[] {
   const taken = new Map<string, number>();
+  const eligible = orders.filter((o) => withdrawalEligible(o, rules));
+  const waiting = new Map<string, number>();
+  for (const o of eligible) waiting.set(o.order.owner, (waiting.get(o.order.owner) ?? 0) + 1);
+  const since = (o: OrderUtxo<WithdrawOrder>) => rules.since?.(refOf(o.utxo)) ?? 0;
   return limited(
-    orders
-      .filter((o) => withdrawalEligible(o, rules))
-      .sort((a, b) => refOf(a.utxo).localeCompare(refOf(b.utxo))),
+    eligible.sort(
+      (a, b) =>
+        waiting.get(a.order.owner)! - waiting.get(b.order.owner)! ||
+        since(a) - since(b) ||
+        refOf(a.utxo).localeCompare(refOf(b.utxo)),
+    ),
     (o) => {
       if (!rules.quota || rules.counted?.(refOf(o.utxo))) return true;
       const n = taken.get(o.order.owner) ?? 0;
