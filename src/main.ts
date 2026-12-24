@@ -2,11 +2,12 @@
 
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ConfigError, loadConfig, redactor, type Config } from './config.ts';
+import { ConfigError, loadConfig, redactor, startNotices, type Config } from './config.ts';
 import { createGameGate, openGameRegistry } from './games/registry.ts';
 import { createDevelopmentStubCore } from './http/development-stub-core.ts';
 import { createApiServer } from './http/server.ts';
 import type { BatcherCore, GameGate } from './ports.ts';
+import { openDeliveryFailures } from './webhook/failures.ts';
 import { createWebhookSender } from './webhook/sender.ts';
 
 /** Compose gives the process 30 seconds after SIGTERM; it leaves before that. */
@@ -35,11 +36,19 @@ async function main(): Promise<void> {
   redact = redactor(config);
   process.on('uncaughtException', fail);
   process.on('unhandledRejection', fail);
+  for (const notice of startNotices(config)) console.warn(notice);
 
   mkdirSync(config.dataDir, { recursive: true });
   const registry = config.controlPlane ? openGameRegistry(join(config.dataDir, 'games.db')) : null;
+  const failures = config.webhook ? openDeliveryFailures(join(config.dataDir, 'webhook.db')) : null;
   const core = createCore(config, createGameGate(registry));
-  const server = createApiServer({ core, config, registry, logError: (error) => console.error(describe(error)) });
+  const server = createApiServer({
+    core,
+    config,
+    registry,
+    logError: (error) => console.error(describe(error)),
+    warnings: () => failures?.warnings() ?? [],
+  });
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -47,14 +56,16 @@ async function main(): Promise<void> {
   });
   console.log(`Deposit batcher listening on port ${config.port}.`);
 
-  const webhook = config.webhook
-    ? createWebhookSender({
-        outbox: core,
-        target: config.webhook,
-        log: (message) => console.warn(redact(message)),
-        isActive: () => core.isActive(),
-      })
-    : null;
+  const webhook =
+    config.webhook && failures
+      ? createWebhookSender({
+          outbox: core,
+          failures,
+          target: config.webhook,
+          log: (message) => console.warn(redact(message)),
+          isActive: () => core.isActive(),
+        })
+      : null;
 
   let stopping = false;
   const shutdown = async () => {
@@ -68,6 +79,7 @@ async function main(): Promise<void> {
     await Promise.all([drained, webhook?.stop()]);
     await core.stop();
     registry?.close();
+    failures?.close();
     process.exit(0);
   };
   for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => void shutdown().catch(fail));

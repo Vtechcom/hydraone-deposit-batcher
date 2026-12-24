@@ -5,6 +5,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { Config } from '../config.ts';
 import type { EventOutbox, TransferEvent } from '../ports.ts';
+import type { DeliveryFailures } from './failures.ts';
 
 /** Fixed for good: an `event_id` must come out the same after the database is rebuilt. */
 const EVENT_NAMESPACE = '9b0c6a3e-5f1d-4c57-9a2e-7d8b1f4c2a61';
@@ -56,12 +57,20 @@ export const RETRY_DELAYS = [
   8 * HOUR,
 ];
 
+/**
+ * Answers that are tried again, like network errors and 5xx. A wrong secret or a drifting clock
+ * (401, 403), a portal being deployed (404) and a passing condition (408, 425, 429) must not lose
+ * an event. Any other answer is final: the event itself is refused.
+ */
+const RETRIED = new Set([401, 403, 404, 408, 425, 429]);
+
 const BATCH = 20;
 const POLL_MS = 5 * SECOND;
 const TIMEOUT_MS = 10 * SECOND;
 
 export interface WebhookOptions {
   outbox: EventOutbox;
+  failures: DeliveryFailures;
   target: NonNullable<Config['webhook']>;
   log: (message: string) => void;
   /** Only the process that holds the lease sends. */
@@ -81,6 +90,7 @@ export interface WebhookSender {
 
 export function createWebhookSender({
   outbox,
+  failures,
   target,
   log,
   isActive,
@@ -113,8 +123,7 @@ export function createWebhookSender({
       });
       await response.body?.cancel();
       if (response.ok) return 'delivered';
-      // As the portal asks: network errors, 429 and 5xx are tried again, other answers are final.
-      return { retry: response.status === 429 || response.status >= 500, reason: `HTTP ${response.status}` };
+      return { retry: RETRIED.has(response.status) || response.status >= 500, reason: `HTTP ${response.status}` };
     } catch {
       return { retry: true, reason: 'no answer' };
     }
@@ -122,11 +131,15 @@ export function createWebhookSender({
 
   async function deliver(event: TransferEvent): Promise<void> {
     const outcome = await post(event);
-    if (outcome === 'delivered') return outbox.markEventDelivered(event.id);
+    if (outcome === 'delivered') {
+      failures.clear(event); // First: an event delivered again does no harm, a count that stays does.
+      return outbox.markEventDelivered(event.id);
+    }
     if (stopped.signal.aborted) return; // Cut off by the shutdown: not counted as a failure.
     const delay = outcome.retry ? RETRY_DELAYS[event.attempts] : undefined;
     const what = `webhook ${event.type} ${event.txHash}: ${outcome.reason}`;
     log(delay === undefined ? `${what}, given up` : `${what}, trying again in ${delay / SECOND} s`);
+    failures.record(event, { reason: outcome.reason, givenUp: delay === undefined, at: now() });
     await outbox.markEventFailed(event.id, delay === undefined ? null : now() + delay);
   }
 

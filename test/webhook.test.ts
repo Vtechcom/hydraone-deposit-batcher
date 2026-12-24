@@ -1,6 +1,10 @@
 import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { TransferEvent } from '../src/ports.ts';
+import { openDeliveryFailures } from '../src/webhook/failures.ts';
 import { createWebhookSender, eventId, RETRY_DELAYS, uuidV5 } from '../src/webhook/sender.ts';
 import { ADDRESS, createFakeCore, TX } from './fake-core.ts';
 
@@ -27,9 +31,11 @@ function setup(answers: (number | Error)[]) {
   const core = createFakeCore(undefined, () => clock.time);
   const sent: { url: string; headers: Record<string, string>; body: string }[] = [];
   const logs: string[] = [];
+  const failures = openDeliveryFailures(':memory:');
   let active = true;
   const sender = createWebhookSender({
     outbox: core,
+    failures,
     target,
     log: (message) => logs.push(message),
     isActive: () => active,
@@ -42,7 +48,7 @@ function setup(answers: (number | Error)[]) {
     },
   });
   const add = (value: TransferEvent) => core.events.push({ ...value, retryAt: 0, delivered: false });
-  return { clock, core, sender, sent, logs, add, standBy: () => (active = false) };
+  return { clock, core, sender, sent, logs, failures, add, standBy: () => (active = false) };
 }
 
 describe('webhook', () => {
@@ -100,20 +106,62 @@ describe('webhook', () => {
     expect(core.events[0]!.delivered).toBe(true);
   });
 
-  it('gives up on a final refusal, and after the last delay, within 24 hours', async () => {
-    const refused = setup([401]);
-    refused.add(event(1));
-    await refused.sender.deliverPending();
-    expect(refused.core.events[0]!.retryAt).toBeNull();
+  it.each([401, 403, 404, 408, 425])('tries again after %i, which says nothing against the event', async (status) => {
+    const { sender, add, core, clock } = setup([status]);
+    add(event(1));
+    await sender.deliverPending();
+    expect(core.events[0]!.retryAt).toBe(clock.time + RETRY_DELAYS[0]!);
+  });
 
-    const last = setup([500]);
-    last.add(event(1, { attempts: RETRY_DELAYS.length }));
-    await last.sender.deliverPending();
-    expect(last.core.events[0]!.retryAt).toBeNull();
-    expect(last.logs[0]).toContain('given up');
+  it.each([400, 409, 413, 422])('gives an event up at once on %i', async (status) => {
+    const { sender, add, core } = setup([status]);
+    add(event(1));
+    await sender.deliverPending();
+    expect(core.events[0]!.retryAt).toBeNull();
+  });
 
+  it('gives up after the last delay, within 24 hours', async () => {
+    const { sender, add, core, logs } = setup([500]);
+    add(event(1, { attempts: RETRY_DELAYS.length }));
+    await sender.deliverPending();
+    expect(core.events[0]!.retryAt).toBeNull();
+    expect(logs[0]).toContain('given up');
     expect(RETRY_DELAYS.reduce((sum, delay) => sum + delay, 0)).toBeLessThanOrEqual(24 * 3_600_000);
     expect([...RETRY_DELAYS].sort((a, b) => a - b)).toEqual(RETRY_DELAYS);
+  });
+
+  it('tells the operator what waits, what was given up and the last failure', async () => {
+    const { sender, add, failures, clock } = setup([401, 422, 200]);
+    expect(failures.warnings()).toEqual([]);
+    add(event(1));
+    await sender.deliverPending();
+    clock.time += 1;
+    add(event(2, { txHash: 'cd'.repeat(32) }));
+    await sender.deliverPending();
+    expect(failures.warnings()).toEqual([
+      {
+        code: 'WEBHOOK_DELIVERY',
+        message:
+          'Events not reported to HydraOne: 1 waiting to be sent again, 1 given up. ' +
+          `Last failure: HTTP 422, bridge.deposited ${'cd'.repeat(32)}, 2027-01-01T00:01:00.001Z.`,
+      },
+    ]);
+    // The waiting one gets through: only what was given up is left.
+    clock.time += RETRY_DELAYS[0]!;
+    await sender.deliverPending();
+    expect(failures.warnings()[0]!.message).toContain('0 waiting to be sent again, 1 given up');
+  });
+
+  it('still tells it after a restart', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'batcher-webhook-'));
+    const path = join(directory, 'webhook.db');
+    const before = openDeliveryFailures(path);
+    before.record(event(1), { reason: 'HTTP 422', givenUp: true, at: 0 });
+    before.close();
+    const after = openDeliveryFailures(path);
+    expect(after.warnings()[0]!.message).toContain('1 given up');
+    after.close();
+    rmSync(directory, { recursive: true });
   });
 
   it('does not let one failing event hold back the others', async () => {
@@ -134,11 +182,13 @@ describe('webhook', () => {
 
   it('on stop cuts off a delivery without counting it, and leaves the event pending', async () => {
     const core = createFakeCore();
+    const failures = openDeliveryFailures(':memory:');
     core.events.push({ ...event(1), retryAt: 0, delivered: false });
     let posted = () => {};
     const waiting = new Promise<void>((resolve) => (posted = resolve));
     const sender = createWebhookSender({
       outbox: core,
+      failures,
       target,
       log: () => {},
       isActive: () => true,
@@ -153,5 +203,6 @@ describe('webhook', () => {
     await waiting;
     await sender.stop();
     expect(core.events[0]).toMatchObject({ delivered: false, attempts: 0, retryAt: 0 });
+    expect(failures.warnings()).toEqual([]);
   });
 });
