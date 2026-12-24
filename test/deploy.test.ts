@@ -29,6 +29,10 @@ const env = {
   DEPOSIT_FEE_LOVELACE: '1500000',
   CONTROL_PLANE_KEY_ID: 'control-plane-test',
   CONTROL_PLANE_SECRET: 'test-secret-do-not-use',
+  HYDRAONE_WEBHOOK_URL: 'https://portal.invalid/v1/webhooks/deposit-system',
+  HYDRAONE_WEBHOOK_KEY_ID: 'batcher-test',
+  HYDRAONE_WEBHOOK_SECRET: 'test-webhook-secret',
+  MAX_DEPOSIT_LOVELACE: '100000000',
 };
 
 const compose = (args: string[], overrides: Record<string, string> = {}) =>
@@ -57,9 +61,16 @@ describe.runIf(process.env['DOCKER_TEST'])('the image under compose', () => {
     const health = await fetch(`http://127.0.0.1:${port}/healthz`);
     expect(await health.json()).toEqual({ status: 'ok', active: true });
     const info = await fetch(`http://127.0.0.1:${port}/v1/info`);
-    expect(await info.json()).toMatchObject({ headId: 'development-stub', depositFee: '1500000' });
+    expect(await info.json()).toMatchObject({
+      headId: 'development-stub',
+      depositFee: '1500000',
+      maxDeposit: '100000000',
+    });
+    const logs = (await compose(['logs', 'batcher'])).stdout;
+    expect(logs).toContain('HYDRA_NODE_URL has no TLS');
+    expect(logs).not.toContain('node.invalid');
     expect((await compose(['exec', '-T', 'batcher', 'sh', '-c', 'id -un && ls /data'])).stdout).toMatch(
-      /^node\n[\s\S]*games\.db/,
+      /^node\n[\s\S]*games\.db[\s\S]*webhook\.db/,
     );
   });
 
