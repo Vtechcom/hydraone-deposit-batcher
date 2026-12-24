@@ -13,7 +13,9 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:docker": "DOCKER_TEST=1 vitest run test/deploy.test.ts",
+    "start": "node --disable-warning=ExperimentalWarning dist/main.js"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
