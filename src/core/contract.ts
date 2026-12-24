@@ -8,10 +8,16 @@ import { addressData, addressFromData, enterpriseAddress, parseWalletAddress, ty
 import { scriptHashOf } from './ledger.ts';
 import { asConstr, constr, decodeData, encodeData, encodeDataHex, fromHex, toHex, type PlutusValue } from './plutus.ts';
 
-/** The Hydra deposit validator of hydra-node 2.5.0. */
-export const HYDRA_DEPOSIT_HASH = '85653fecc2d185c67b90ad223021df0c5c170f20b91628c09e42be83';
-export const MIN_LOCK_MS = 10 * 60 * 1000;
-export const MAX_LOCK_MS = 2 * 60 * 60 * 1000;
+/** The parameters the validator is deployed with, as `contracts/preprod.json` gives them. */
+export interface ContractParams {
+  /** Script hash of the Hydra deposit validator of the node's version. */
+  hydra_deposit: string;
+  /** Milliseconds. */
+  min_lock: number;
+  max_lock: number;
+  /** If given, the applied validator must have this hash. */
+  script_hash?: string;
+}
 
 export interface BatcherScript {
   /** Single-CBOR Plutus V3, hex. */
@@ -29,13 +35,12 @@ export interface Blueprint {
 }
 
 /** Applies the parameters to the compiled validator, matching them by title. */
-export function loadBatcherScript(
-  blueprint: Blueprint,
-  params: { hydraDepositHash?: string; minLockMs?: number; maxLockMs?: number } = {},
-): BatcherScript {
-  const hydraDepositHash = params.hydraDepositHash ?? HYDRA_DEPOSIT_HASH;
-  const minLockMs = params.minLockMs ?? MIN_LOCK_MS;
-  const maxLockMs = params.maxLockMs ?? MAX_LOCK_MS;
+export function loadBatcherScript(blueprint: Blueprint, params: ContractParams): BatcherScript {
+  const { hydra_deposit: hydraDepositHash, min_lock: minLockMs, max_lock: maxLockMs } = params;
+  if (!/^[0-9a-f]{56}$/.test(String(hydraDepositHash))) throw new Error('hydra_deposit is not a script hash');
+  if (!Number.isSafeInteger(minLockMs) || !Number.isSafeInteger(maxLockMs) || minLockMs <= 0 || maxLockMs <= minLockMs) {
+    throw new Error('min_lock and max_lock must be milliseconds, max_lock the larger');
+  }
   const validator = blueprint.validators.find((v) => v.title === 'batcher.batcher.spend');
   if (!validator) throw new Error('the blueprint has no validator batcher.batcher.spend');
   const values: Record<string, PlutusValue> = {
@@ -55,6 +60,9 @@ export function loadBatcherScript(
   const applied = uplc.applyArgs(uplc.decodeToFlat(validator.compiledCode), args);
   const cbor = toHex(wrapBytes(applied));
   const hash = scriptHashOf(cbor);
+  if (params.script_hash && params.script_hash !== hash) {
+    throw new Error('the blueprint and the parameters file do not belong together: the script hash differs');
+  }
   return {
     cbor,
     hash,
@@ -189,6 +197,24 @@ export const hydraDepositDatum = (d: HydraDeposit): PlutusValue =>
       constr(0, constr(0, fromHex(c.txHash), BigInt(c.index)), payoutBytes(c.recipient, c.lovelace)),
     ),
   );
+
+/**
+ * The references a deposit says its outputs will have in the head. Hydra does not check
+ * them against anything, so whoever deposits can name any reference.
+ */
+export function readDepositClaims(datumHex: string | undefined): string[] {
+  if (datumHex === undefined) return [];
+  try {
+    const list = asConstr(decodeData(datumHex), 0, 3)?.[2];
+    if (!Array.isArray(list)) return [];
+    return list.flatMap((item) => {
+      const ref = asConstr(asConstr(item, 0, 2)?.[0], 0, 2);
+      return ref?.[0] instanceof Uint8Array && typeof ref[1] === 'bigint' ? [`${toHex(ref[0])}#${ref[1]}`] : [];
+    });
+  } catch {
+    return [];
+  }
+}
 
 /**
  * Reads the datum of a deposit at the Hydra script. Null unless every commit is a plain

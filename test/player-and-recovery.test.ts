@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { HYDRA_DEPOSIT_HASH, hydraDepositDatum, readHydraDeposit, readOrder } from '../src/core/contract.ts';
+import { hydraDepositDatum, readHydraDeposit, readOrder } from '../src/core/contract.ts';
 import { enterpriseAddress, parseWalletAddress } from '../src/core/address.ts';
 import { ScriptFailed } from '../src/core/evaluate.ts';
 import { C, msToSlot, scriptHashOf, slotToMs, type Utxo } from '../src/core/ledger.ts';
@@ -45,7 +45,7 @@ describe('recovering a deposit the head did not take', () => {
     lovelace: ada(5),
   }));
   const datum = encodeDataHex(hydraDepositDatum({ headId: HEAD_ID, deadline, commits }));
-  const deposit = (): Utxo => utxo(enterpriseAddress(HYDRA_DEPOSIT_HASH, true), ada(10), { datum });
+  const deposit = (): Utxo => utxo(enterpriseAddress(script.hydraDepositHash, true), ada(10), { datum });
   const refunds: FeeRefund[] = [
     { txHash: 'aa'.repeat(32), index: 1, address: player(1).wallet, fee: ada(1.5) },
     { txHash: 'aa'.repeat(32), index: 2, address: player(2).wallet, fee: ada(0.2) },
@@ -63,7 +63,7 @@ describe('recovering a deposit the head did not take', () => {
     });
 
   it('uses the script of the hash the contract is built with', () => {
-    expect(scriptHashOf(b0.hydraDepositScript)).toBe(HYDRA_DEPOSIT_HASH);
+    expect(scriptHashOf(b0.hydraDepositScript)).toBe(script.hydraDepositHash);
     expect(readHydraDeposit(datum)).toEqual({ headId: HEAD_ID, deadline, commits });
   });
 

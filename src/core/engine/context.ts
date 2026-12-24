@@ -1,0 +1,182 @@
+// What one pass of the loop works with: its dependencies, what it read of the world, and the
+// two things every part does, sending a stored transaction and picking the wallet's money.
+
+import type { OperatorWarning } from '../../ports.ts';
+import { ChainUnavailable, SubmitRejected, type ChainApi, type TxOnChain } from '../chain/api.ts';
+import type { BatcherScript } from '../contract.ts';
+import type { HeadApi, HeadState } from '../head/api.ts';
+import type { Signer } from '../keys.ts';
+import { C, isSpendableFunds, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
+import { BATCH_SIZE } from '../select.ts';
+import type { Job, Store } from '../store.ts';
+import { refundOutputs } from '../tx/recover.ts';
+import type { FeeWallet } from '../tx/batch.ts';
+
+export type Log = (level: 'info' | 'warn' | 'error', event: string, fields?: Record<string, string | number>) => void;
+
+export interface EngineSettings {
+  operator: string;
+  depositFee: bigint;
+  /** Below this much spendable ADA no new deposit is taken or batched. */
+  pauseBelow: bigint;
+  warnBelow: bigint;
+  withdrawalsPerDay: number;
+  /** Overrides where the reference script is looked for. */
+  scriptReference?: string;
+}
+
+/** 10 ADA and the fees of a full batch, which may all have to be given back. */
+export const defaultPauseBelow = (fee: bigint): bigint => 10_000_000n + BigInt(BATCH_SIZE) * fee;
+
+export interface HeadEvents {
+  finalized: Set<string>;
+  activated: Set<string>;
+  expired: Set<string>;
+  /** When the node last said a decommit is done. */
+  decommitFinalizedAt: number;
+  /** Refusals by transaction id. */
+  refused: Map<string, string>;
+}
+
+export interface Engine {
+  chain: ChainApi;
+  head: HeadApi;
+  store: Store;
+  script: BatcherScript;
+  batcher: Signer;
+  settings: EngineSettings;
+  now: () => number;
+  log: Log;
+  holder: string;
+  events: HeadEvents;
+  /** Orders that made a batch fail; left out until the process restarts. */
+  broken: Set<string>;
+  /** What each pending deposit of others names, by its transaction id. */
+  claims: Map<string, string[]>;
+  /** When an unconfirmed player transaction was last sent again. */
+  resent: Map<string, number>;
+  warnings: Map<string, OperatorWarning>;
+}
+
+export interface World {
+  params: ProtocolParams;
+  tipSlot: number;
+  head: HeadState;
+  /** UTxOs at the batcher script on L1. */
+  script: Utxo[];
+  wallet: Utxo[];
+  /** The confirmed snapshot; null while the head is not open. */
+  snapshot: Utxo[] | null;
+  pendingDeposits: string[] | null;
+  /** References the pending deposits of others name; null if one of them could not be read. */
+  claimed: Set<string> | null;
+}
+
+/**
+ * Why the node's settings cannot be served, or null. The head must be able to take a
+ * deposit within `min_lock`, and the deadline asked for must be one the contract accepts.
+ */
+export function depositTiming(script: BatcherScript, head: HeadState): string | null {
+  const { depositPeriodMs: period, depositActivationMs: activation } = head;
+  if (period === null || activation === null) return 'the node has not said what its deposit period is';
+  const seconds = (ms: number) => `${ms / 1000} s`;
+  if (activation + period >= script.minLockMs) {
+    return `the node's deposit activation (${seconds(activation)}) and period (${seconds(period)}) must add up to less than min_lock (${seconds(script.minLockMs)})`;
+  }
+  // The bounds of a batch are about two minutes apart.
+  if (activation + 2 * period > script.maxLockMs - 180_000) {
+    return `the node's deposit period (${seconds(period)}) is too long for max_lock (${seconds(script.maxLockMs)})`;
+  }
+  return null;
+}
+
+export const RESEND_MS = 30_000;
+/** How far past its upper bound a transaction must be, unseen, before it is given up. */
+export const EXPIRY_MARGIN_SLOTS = 60;
+export const LEASE_MS = 30_000;
+
+export function warn(engine: Engine, code: string, message: string | null): void {
+  if (message === null) {
+    engine.warnings.delete(code);
+    return;
+  }
+  if (engine.warnings.get(code)?.message !== message) engine.log('warn', code, { message });
+  engine.warnings.set(code, { code, message });
+}
+
+export const inputsOf = (cbor: string): string[] => {
+  if (!cbor) return [];
+  const inputs = C.Transaction.from_hex(cbor).body().inputs();
+  return Array.from({ length: inputs.len() }, (_, i) => {
+    const input = inputs.get(i);
+    return `${input.transaction_id().to_hex()}#${input.index()}`;
+  });
+};
+
+/** A provider may still list what a transaction that just landed has spent. */
+const LAG_MS = 10 * 60 * 1000;
+
+/** Everything a transaction in flight, or one that just landed, spends. */
+export const inFlight = (engine: Engine): Set<string> =>
+  new Set(
+    [...engine.store.openJobs(), ...engine.store.doneJobs(engine.now() - LAG_MS)].flatMap((job) => inputsOf(job.cbor)),
+  );
+
+export function feeWallet(engine: Engine, world: World): FeeWallet {
+  const busy = inFlight(engine);
+  return {
+    keyHash: engine.batcher.keyHash,
+    address: engine.batcher.address,
+    funds: world.wallet.filter((u) => isSpendableFunds(u) && !busy.has(refOf(u))),
+  };
+}
+
+/** Fees that may still have to go back to players, as the outputs that would pay them. */
+export function reservedLovelace(engine: Engine, params: ProtocolParams): bigint {
+  const owed = [
+    ...engine.store.openJobs('deposit').flatMap((job) => job.data.orders ?? []),
+    ...engine.store.debts().map((d) => ({ ref: d.ref, recipient: d.address, fee: String(d.fee) })),
+  ];
+  const refunds = owed.map((o) => ({ txHash: '00'.repeat(32), index: 0, address: o.recipient, fee: BigInt(o.fee) }));
+  return refundOutputs(refunds, params).reduce((s, o) => s + o.lovelace, 0n);
+}
+
+export const spendableLovelace = (world: World): bigint =>
+  world.wallet.filter(isSpendableFunds).reduce((s, u) => s + u.lovelace, 0n);
+
+export const holdsLease = (engine: Engine): boolean => engine.store.lease(engine.holder, LEASE_MS);
+
+/** Sends a stored batch transaction again or for the first time. Never anything else. */
+export async function send(engine: Engine, job: Job): Promise<void> {
+  if (!job.cbor || !holdsLease(engine)) return;
+  job.sentAt = engine.now();
+  engine.store.saveJob(job);
+  try {
+    await engine.chain.submit(job.cbor);
+    engine.log('info', 'sent', { kind: job.kind, txId: job.txId });
+  } catch (error) {
+    // Refused may mean it is already in; unreachable says nothing. Both are settled by
+    // looking at the chain, and by sending the same bytes again until it expires.
+    if (!(error instanceof SubmitRejected) && !(error instanceof ChainUnavailable)) throw error;
+    engine.log('warn', 'send-failed', { kind: job.kind, txId: job.txId, reason: error.message.slice(0, 300) });
+  }
+}
+
+/** Where a sent L1 transaction stands; resends it while it can still be included. */
+export async function settle(
+  engine: Engine,
+  world: World,
+  job: Job,
+): Promise<{ state: 'onchain'; tx: TxOnChain } | { state: 'pending' | 'expired' }> {
+  const tx = await engine.chain.transaction(job.txId);
+  if (tx) return { state: 'onchain', tx };
+  if (job.validTo !== null && world.tipSlot > job.validTo + EXPIRY_MARGIN_SLOTS) return { state: 'expired' };
+  if (job.sentAt === null || engine.now() - job.sentAt >= RESEND_MS) await send(engine, job);
+  return { state: 'pending' };
+}
+
+export function close(engine: Engine, job: Job, status: 'done' | 'failed'): void {
+  job.status = status;
+  engine.store.saveJob(job);
+  engine.log('info', `job-${status}`, { kind: job.kind, txId: job.txId });
+}

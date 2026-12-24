@@ -1,10 +1,17 @@
 // Shared fixtures: the compiled validator, preprod's parameters, wallets and UTxOs.
 
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 import type { DepositOrder, WithdrawOrder } from '../src/ports.ts';
-import { depositDatum, feesDatum, loadBatcherScript, withdrawDatum, type Blueprint } from '../src/core/contract.ts';
+import {
+  depositDatum,
+  feesDatum,
+  loadBatcherScript,
+  withdrawDatum,
+  type Blueprint,
+  type ContractParams,
+} from '../src/core/contract.ts';
 import { loadSigner, type Signer } from '../src/core/keys.ts';
 import { C, type ProtocolParams, type Utxo } from '../src/core/ledger.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
@@ -12,9 +19,13 @@ import type { FeeWallet } from '../src/core/tx/batch.ts';
 
 const read = (name: string): unknown => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
 
-// A snapshot of the validator with `min_lock` and the signed withdrawal, compiled with
-// aiken 1.1.21. Point this at contracts/plutus.json once that carries them.
-export const blueprint = read('plutus.json') as Blueprint;
+// The repository's contract once it has its parameters file; until the contract branch is
+// merged, the copy of its commit 46e7879 in fixtures/.
+const merged = existsSync(new URL('../contracts/preprod.json', import.meta.url));
+export const blueprint = (merged ? read('../../contracts/plutus.json') : read('plutus.json')) as Blueprint;
+export const contractParams = (
+  merged ? read('../../contracts/preprod.json') : read('contract-params.json')
+) as ContractParams;
 export const params = read('preprod-params.json') as ProtocolParams;
 export const b0 = read('preprod-b0-transactions.json') as {
   scripts: Record<string, string>;
@@ -27,7 +38,7 @@ export const b0 = read('preprod-b0-transactions.json') as {
   }[];
 };
 
-export const script = loadBatcherScript(blueprint);
+export const script = loadBatcherScript(blueprint, contractParams);
 
 const seeded = (seed: string) => createHash('sha256').update(seed).digest('hex');
 

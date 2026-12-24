@@ -1,0 +1,478 @@
+// SQLite. A cache of what the chain and the head say, plus what they cannot say yet: the
+// signed transactions that were sent and not yet seen. No key is ever stored here.
+
+import { DatabaseSync } from 'node:sqlite';
+
+import type { Transfer, TransferEvent, TransferKind, TransferStatus } from '../ports.ts';
+
+export interface TransferRow {
+  /** The order: `txHash#index`. */
+  ref: string;
+  txId: string;
+  kind: TransferKind;
+  status: TransferStatus;
+  amount: bigint;
+  fee: bigint;
+  address: string;
+  owner: string;
+  game: string | null;
+  /** The order was seen at the script. */
+  seen: boolean;
+  createdAt: number;
+  updatedAt: number;
+  unsignedCbor: string | null;
+  signedCbor: string | null;
+  /** Slot after which the player's transaction is no longer accepted. */
+  validTo: number | null;
+}
+
+export type JobKind = 'deposit' | 'withdraw-head' | 'withdraw-l1' | 'recover' | 'fee-refund' | 'reference';
+
+export interface JobOrder {
+  ref: string;
+  owner: string;
+  recipient: string;
+  amount: string;
+  fee: string;
+}
+
+export interface JobData {
+  orders?: JobOrder[];
+  /** Deposit: POSIX ms. */
+  deadline?: number;
+  /** Deposit: the node says it is active and takes it now. */
+  activated?: boolean;
+  /** Deposit: the head will no longer take it. */
+  overdue?: boolean;
+  /** Recovery and fee refund: the deposit they are about, and the orders they give the fee back for. */
+  depositTxId?: string;
+  refunded?: string[];
+  /** Head withdrawal: the node took the request. */
+  accepted?: boolean;
+  /** Head withdrawal: the head was busy with a deposit; send again after it. */
+  blocked?: boolean;
+}
+
+export interface Job {
+  txId: string;
+  kind: JobKind;
+  /** The signed transaction, stored before it is first sent. */
+  cbor: string;
+  status: 'open' | 'done' | 'failed';
+  /** For a deposit: it is in a block. */
+  onChain: boolean;
+  validTo: number | null;
+  createdAt: number;
+  sentAt: number | null;
+  data: JobData;
+}
+
+/** A player's own transaction that takes an order back. */
+export interface Cancel {
+  txId: string;
+  ref: string;
+  unsignedCbor: string;
+  signedCbor: string | null;
+  validTo: number;
+  inHead: boolean;
+  owner: string;
+  status: 'built' | 'sent' | 'done' | 'failed';
+}
+
+/** A fee to give back for a deposit the head did not take. */
+export interface FeeDebt {
+  ref: string;
+  depositTxId: string;
+  address: string;
+  fee: bigint;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS lease (id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS transfers (
+  ref TEXT PRIMARY KEY, tx_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, amount TEXT NOT NULL,
+  fee TEXT NOT NULL, address TEXT NOT NULL, owner TEXT NOT NULL, game TEXT, seen INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, unsigned_cbor TEXT, signed_cbor TEXT, valid_to INTEGER);
+CREATE INDEX IF NOT EXISTS transfers_tx ON transfers (tx_id);
+CREATE INDEX IF NOT EXISTS transfers_address ON transfers (address, created_at);
+CREATE INDEX IF NOT EXISTS transfers_status ON transfers (status);
+CREATE TABLE IF NOT EXISTS jobs (
+  tx_id TEXT PRIMARY KEY, kind TEXT NOT NULL, cbor TEXT NOT NULL, status TEXT NOT NULL, on_chain INTEGER NOT NULL,
+  valid_to INTEGER, created_at INTEGER NOT NULL, sent_at INTEGER, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cancels (
+  tx_id TEXT PRIMARY KEY, ref TEXT NOT NULL, unsigned_cbor TEXT NOT NULL, signed_cbor TEXT, valid_to INTEGER NOT NULL,
+  in_head INTEGER NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fee_debts (ref TEXT PRIMARY KEY, deposit_tx_id TEXT NOT NULL, address TEXT NOT NULL, fee TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS picks (ref TEXT PRIMARY KEY, owner TEXT NOT NULL, picked_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, tx_hash TEXT NOT NULL, address TEXT NOT NULL,
+  amount TEXT NOT NULL, game TEXT, occurred_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  retry_at INTEGER, delivered_at INTEGER, given_up INTEGER NOT NULL DEFAULT 0, UNIQUE (type, tx_hash));
+`;
+
+type Row = Record<string, string | number | bigint | null>;
+
+const transferRow = (r: Row): TransferRow => ({
+  ref: r['ref'] as string,
+  txId: r['tx_id'] as string,
+  kind: r['kind'] as TransferKind,
+  status: r['status'] as TransferStatus,
+  amount: BigInt(r['amount'] as string),
+  fee: BigInt(r['fee'] as string),
+  address: r['address'] as string,
+  owner: r['owner'] as string,
+  game: r['game'] as string | null,
+  seen: r['seen'] === 1,
+  createdAt: Number(r['created_at']),
+  updatedAt: Number(r['updated_at']),
+  unsignedCbor: r['unsigned_cbor'] as string | null,
+  signedCbor: r['signed_cbor'] as string | null,
+  validTo: r['valid_to'] === null ? null : Number(r['valid_to']),
+});
+
+const jobRow = (r: Row): Job => ({
+  txId: r['tx_id'] as string,
+  kind: r['kind'] as JobKind,
+  cbor: r['cbor'] as string,
+  status: r['status'] as Job['status'],
+  onChain: r['on_chain'] === 1,
+  validTo: r['valid_to'] === null ? null : Number(r['valid_to']),
+  createdAt: Number(r['created_at']),
+  sentAt: r['sent_at'] === null ? null : Number(r['sent_at']),
+  data: JSON.parse(r['data'] as string) as JobData,
+});
+
+export const publicTransfer = (t: TransferRow): Transfer =>
+  ({
+    txId: t.txId,
+    kind: t.kind,
+    status: t.status,
+    amount: t.amount,
+    fee: t.fee,
+    ref: t.seen ? t.ref : null,
+    address: t.address,
+    game: t.game,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+  }) as Transfer;
+
+export class Store {
+  readonly #db: DatabaseSync;
+  readonly #now: () => number;
+  /** True when the database did not exist before: history has to be read from the chain. */
+  readonly fresh: boolean;
+
+  constructor(path: string, now: () => number = Date.now) {
+    this.#now = now;
+    this.#db = new DatabaseSync(path);
+    this.#db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+    this.#db.exec(SCHEMA);
+    this.fresh = this.meta('rebuilt_at') === null;
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  #inside = false;
+
+  /** All or nothing. Nested calls join the outer one. */
+  atomic<T>(work: () => T): T {
+    if (this.#inside) return work();
+    this.#db.exec('BEGIN IMMEDIATE');
+    this.#inside = true;
+    try {
+      const result = work();
+      this.#db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      this.#inside = false;
+    }
+  }
+
+  meta(key: string): string | null {
+    const row = this.#db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as Row | undefined;
+    return row ? (row['value'] as string) : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.#db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value);
+  }
+
+  // ---- lease -----------------------------------------------------------------------------
+
+  /** Takes or renews the lease. False while another holder's is still running. */
+  lease(holder: string, ttlMs: number): boolean {
+    return this.atomic(() => {
+      const now = this.#now();
+      const row = this.#db.prepare('SELECT holder, expires_at FROM lease WHERE id = 1').get() as Row | undefined;
+      if (row && row['holder'] !== holder && Number(row['expires_at']) > now) return false;
+      this.#db.prepare('INSERT OR REPLACE INTO lease (id, holder, expires_at) VALUES (1, ?, ?)').run(holder, now + ttlMs);
+      return true;
+    });
+  }
+
+  release(holder: string): void {
+    this.#db.prepare('DELETE FROM lease WHERE id = 1 AND holder = ?').run(holder);
+  }
+
+  // ---- transfers -------------------------------------------------------------------------
+
+  insertTransfer(t: Omit<TransferRow, 'createdAt' | 'updatedAt'>): void {
+    const now = this.#now();
+    this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO transfers (ref, tx_id, kind, status, amount, fee, address, owner, game, seen,
+           created_at, updated_at, unsigned_cbor, signed_cbor, valid_to)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        t.ref,
+        t.txId,
+        t.kind,
+        t.status,
+        String(t.amount),
+        String(t.fee),
+        t.address,
+        t.owner,
+        t.game,
+        t.seen ? 1 : 0,
+        now,
+        now,
+        t.unsignedCbor,
+        t.signedCbor,
+        t.validTo,
+      );
+  }
+
+  /** `done` also leaves the event for the webhook, once per transaction and kind. */
+  setStatus(ref: string, status: TransferStatus, patch: { seen?: boolean; signedCbor?: string | null } = {}): void {
+    const t = this.transferByRef(ref);
+    if (!t) return;
+    const seen = patch.seen ?? t.seen;
+    const signed = patch.signedCbor === undefined ? t.signedCbor : patch.signedCbor;
+    if (t.status === status && t.seen === seen && t.signedCbor === signed) return;
+    const now = this.#now();
+    this.#db
+      .prepare('UPDATE transfers SET status = ?, seen = ?, signed_cbor = ?, updated_at = ? WHERE ref = ?')
+      .run(status, seen ? 1 : 0, signed, now, ref);
+    if (status === 'done') {
+      this.#db
+        .prepare(
+          `INSERT OR IGNORE INTO events (type, tx_hash, address, amount, game, occurred_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          t.kind === 'deposit' ? 'bridge.deposited' : 'bridge.withdrawn',
+          t.txId,
+          t.address,
+          String(t.amount),
+          t.game,
+          now,
+        );
+    }
+  }
+
+  /** The order got a new reference: the head closed and fanned it out to L1. */
+  moveTransfer(from: string, to: string): void {
+    this.#db.prepare('UPDATE OR IGNORE transfers SET ref = ?, updated_at = ? WHERE ref = ?').run(to, this.#now(), from);
+  }
+
+  transferByRef(ref: string): TransferRow | null {
+    const row = this.#db.prepare('SELECT * FROM transfers WHERE ref = ?').get(ref) as Row | undefined;
+    return row ? transferRow(row) : null;
+  }
+
+  transferByTx(txId: string): TransferRow | null {
+    const row = this.#db.prepare('SELECT * FROM transfers WHERE tx_id = ? ORDER BY ref LIMIT 1').get(txId) as
+      | Row
+      | undefined;
+    return row ? transferRow(row) : null;
+  }
+
+  transfersByAddress(address: string, limit = 100): TransferRow[] {
+    return (
+      this.#db
+        .prepare('SELECT * FROM transfers WHERE address = ? ORDER BY created_at DESC, ref DESC LIMIT ?')
+        .all(address, limit) as Row[]
+    ).map(transferRow);
+  }
+
+  transfersByStatus(...statuses: TransferStatus[]): TransferRow[] {
+    return (
+      this.#db
+        .prepare(`SELECT * FROM transfers WHERE status IN (${statuses.map(() => '?').join(',')}) ORDER BY created_at`)
+        .all(...statuses) as Row[]
+    ).map(transferRow);
+  }
+
+  /** Drops what was built and never signed, a day after it stopped being valid. */
+  prune(): void {
+    const before = this.#now() - 24 * 60 * 60 * 1000;
+    this.#db.prepare("DELETE FROM transfers WHERE status = 'expired' AND seen = 0 AND updated_at < ?").run(before);
+    this.#db.prepare("DELETE FROM cancels WHERE status = 'built' AND valid_to < ?").run(Math.floor(before / 1000) - 1655683200);
+  }
+
+  stats(game: string) {
+    const rows = (this.#db.prepare('SELECT * FROM transfers WHERE game = ?').all(game) as Row[]).map(transferRow);
+    const done = (kind: TransferKind) => rows.filter((t) => t.kind === kind && t.status === 'done');
+    const sum = (list: TransferRow[]) => list.reduce((s, t) => s + t.amount, 0n);
+    return {
+      deposits: done('deposit').length,
+      withdrawals: done('withdrawal').length,
+      depositedLovelace: sum(done('deposit')),
+      withdrawnLovelace: sum(done('withdrawal')),
+      pending: rows.filter((t) => ['submitted', 'waiting', 'batched', 'refundable'].includes(t.status)).length,
+      returned: rows.filter((t) => t.status === 'returned').length,
+    };
+  }
+
+  // ---- jobs ------------------------------------------------------------------------------
+
+  /** Stores a signed transaction. Call before sending it. */
+  addJob(job: Pick<Job, 'txId' | 'kind' | 'cbor' | 'validTo' | 'data'>): Job {
+    this.#db
+      .prepare(
+        `INSERT INTO jobs (tx_id, kind, cbor, status, on_chain, valid_to, created_at, sent_at, data)
+         VALUES (?, ?, ?, 'open', 0, ?, ?, NULL, ?)`,
+      )
+      .run(job.txId, job.kind, job.cbor, job.validTo, this.#now(), JSON.stringify(job.data));
+    return this.job(job.txId)!;
+  }
+
+  saveJob(job: Job): void {
+    this.#db
+      .prepare('UPDATE jobs SET status = ?, on_chain = ?, sent_at = ?, data = ? WHERE tx_id = ?')
+      .run(job.status, job.onChain ? 1 : 0, job.sentAt, JSON.stringify(job.data), job.txId);
+  }
+
+  job(txId: string): Job | null {
+    const row = this.#db.prepare('SELECT * FROM jobs WHERE tx_id = ?').get(txId) as Row | undefined;
+    return row ? jobRow(row) : null;
+  }
+
+  openJobs(...kinds: JobKind[]): Job[] {
+    const jobs = (this.#db.prepare("SELECT * FROM jobs WHERE status = 'open' ORDER BY created_at").all() as Row[]).map(
+      jobRow,
+    );
+    return kinds.length ? jobs.filter((j) => kinds.includes(j.kind)) : jobs;
+  }
+
+  /** Jobs done that were created after `since`. */
+  doneJobs(since: number): Job[] {
+    return (this.#db.prepare("SELECT * FROM jobs WHERE status = 'done' AND created_at > ?").all(since) as Row[]).map(
+      jobRow,
+    );
+  }
+
+  // ---- cancels ---------------------------------------------------------------------------
+
+  saveCancel(c: Cancel): void {
+    this.#db
+      .prepare('INSERT OR REPLACE INTO cancels VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(c.txId, c.ref, c.unsignedCbor, c.signedCbor, c.validTo, c.inHead ? 1 : 0, c.owner, c.status);
+  }
+
+  cancel(txId: string): Cancel | null {
+    const row = this.#db.prepare('SELECT * FROM cancels WHERE tx_id = ?').get(txId) as Row | undefined;
+    return row ? this.#cancelRow(row) : null;
+  }
+
+  sentCancels(): Cancel[] {
+    return (this.#db.prepare("SELECT * FROM cancels WHERE status = 'sent'").all() as Row[]).map((r) => this.#cancelRow(r));
+  }
+
+  /** A refund of this order that was sent, whether or not it has arrived. */
+  cancelOf(ref: string): Cancel | null {
+    const row = this.#db.prepare("SELECT * FROM cancels WHERE ref = ? AND status IN ('sent', 'done')").get(ref) as
+      | Row
+      | undefined;
+    return row ? this.#cancelRow(row) : null;
+  }
+
+  #cancelRow(r: Row): Cancel {
+    return {
+      txId: r['tx_id'] as string,
+      ref: r['ref'] as string,
+      unsignedCbor: r['unsigned_cbor'] as string,
+      signedCbor: r['signed_cbor'] as string | null,
+      validTo: Number(r['valid_to']),
+      inHead: r['in_head'] === 1,
+      owner: r['owner'] as string,
+      status: r['status'] as Cancel['status'],
+    };
+  }
+
+  // ---- fees owed -------------------------------------------------------------------------
+
+  owe(debt: FeeDebt): void {
+    this.#db
+      .prepare('INSERT OR IGNORE INTO fee_debts VALUES (?, ?, ?, ?)')
+      .run(debt.ref, debt.depositTxId, debt.address, String(debt.fee));
+  }
+
+  paid(refs: string[]): void {
+    const statement = this.#db.prepare('DELETE FROM fee_debts WHERE ref = ?');
+    for (const ref of refs) statement.run(ref);
+  }
+
+  debts(): FeeDebt[] {
+    return (this.#db.prepare('SELECT * FROM fee_debts ORDER BY ref').all() as Row[]).map((r) => ({
+      ref: r['ref'] as string,
+      depositTxId: r['deposit_tx_id'] as string,
+      address: r['address'] as string,
+      fee: BigInt(r['fee'] as string),
+    }));
+  }
+
+  // ---- withdrawal limit ------------------------------------------------------------------
+
+  /** Records that the order was picked for a batch; an order counts once. */
+  pick(ref: string, owner: string): void {
+    this.#db.prepare('INSERT OR IGNORE INTO picks VALUES (?, ?, ?)').run(ref, owner, this.#now());
+  }
+
+  picked(ref: string): boolean {
+    return this.#db.prepare('SELECT 1 FROM picks WHERE ref = ?').get(ref) !== undefined;
+  }
+
+  picksSince(owner: string, since: number): number {
+    const row = this.#db.prepare('SELECT COUNT(*) AS n FROM picks WHERE owner = ? AND picked_at > ?').get(owner, since);
+    return Number((row as Row)['n']);
+  }
+
+  // ---- events ----------------------------------------------------------------------------
+
+  pendingEvents(limit: number): TransferEvent[] {
+    return (
+      this.#db
+        .prepare(
+          `SELECT * FROM events WHERE delivered_at IS NULL AND given_up = 0 AND (retry_at IS NULL OR retry_at <= ?)
+           ORDER BY id LIMIT ?`,
+        )
+        .all(this.#now(), limit) as Row[]
+    ).map((r) => ({
+      id: Number(r['id']),
+      type: r['type'] as TransferEvent['type'],
+      txHash: r['tx_hash'] as string,
+      address: r['address'] as string,
+      amountLovelace: BigInt(r['amount'] as string),
+      game: r['game'] as string | null,
+      occurredAt: Number(r['occurred_at']),
+      attempts: Number(r['attempts']),
+    }));
+  }
+
+  eventDelivered(id: number): void {
+    this.#db.prepare('UPDATE events SET delivered_at = ? WHERE id = ?').run(this.#now(), id);
+  }
+
+  eventFailed(id: number, retryAt: number | null): void {
+    this.#db
+      .prepare('UPDATE events SET attempts = attempts + 1, retry_at = ?, given_up = ? WHERE id = ?')
+      .run(retryAt, retryAt === null ? 1 : 0, id);
+  }
+}
