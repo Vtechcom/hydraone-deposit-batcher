@@ -25,7 +25,7 @@ import { ChainUnavailable, SubmitRejected, type ChainApi } from './chain/api.ts'
 import { readOrder, withdrawDatum, type BatcherScript } from './contract.ts';
 import { depositTiming, inputsOf, nodeWalletLow, LEASE_MS, type Engine, type EngineSettings, type Log } from './engine/context.ts';
 import { msUntil } from './engine/budget.ts';
-import { headBusy } from './engine/deposits.ts';
+import { headBusy, MAX_STALLED, stalledBatches } from './engine/deposits.ts';
 import { refundAddress } from './engine/players.ts';
 import { tick, type Seen } from './engine/tick.ts';
 import { HeadUnavailable, type HeadApi, type HeadEvent } from './head/api.ts';
@@ -115,7 +115,7 @@ export class Service implements BatcherCore {
       holder: randomUUID(),
       events: {
         finalized: new Set(),
-        activated: new Set(),
+        activated: new Map(),
         expired: new Set(),
         decommitFinalizedAt: 0,
         refused: new Map(),
@@ -212,7 +212,9 @@ export class Service implements BatcherCore {
 
   onHeadEvent(event: HeadEvent): void {
     const events = this.engine.events;
-    if (event.tag === 'DepositActivated') events.activated.add(event.depositTxId);
+    if (event.tag === 'DepositActivated') {
+      if (!events.activated.has(event.depositTxId)) events.activated.set(event.depositTxId, this.engine.now());
+    }
     else if (event.tag === 'DepositExpired') events.expired.add(event.depositTxId);
     else if (event.tag === 'CommitFinalized') events.finalized.add(event.depositTxId);
     else if (event.tag === 'DecommitFinalized') events.decommitFinalizedAt = this.engine.now();
@@ -247,6 +249,7 @@ export class Service implements BatcherCore {
       depositTiming(this.engine.script, head) !== null ||
       this.engine.warnings.has('head-min-ada') ||
       nodeWalletLow(this.engine) ||
+      stalledBatches(this.engine).length >= MAX_STALLED ||
       this.engine.warnings.has('chain') ||
       !seen?.referenceScript ||
       seen.spendable - seen.reserved < this.#settings.pauseBelow
@@ -262,7 +265,7 @@ export class Service implements BatcherCore {
   async info(): Promise<BatcherInfo> {
     const { store, batcher, script } = this.engine;
     const waiting = store.transfersByStatus('waiting').filter((t) => t.kind === 'deposit').length;
-    const inFlight = store.openJobs('deposit').some((j) => !j.data.overdue) ? 1 : 0;
+    const inFlight = store.openJobs('deposit').some((j) => !j.data.overdue && !j.data.stalled) ? 1 : 0;
     return {
       network: 'preprod',
       headId: this.#headId(),
@@ -594,7 +597,8 @@ export class Service implements BatcherCore {
   async operatorStatus(): Promise<OperatorStatus> {
     const { store, head, warnings } = this.engine;
     const job =
-      store.openJobs('deposit').find((j) => !j.data.overdue) ?? store.openJobs('withdraw-head', 'withdraw-l1')[0];
+      store.openJobs('deposit').find((j) => !j.data.overdue && !j.data.stalled) ??
+      store.openJobs('withdraw-head', 'withdraw-l1')[0];
     const extra = this.#active ? [] : [{ code: 'standby', message: 'another process holds the lease' }];
     return {
       headStatus: head.state().status,

@@ -47,6 +47,8 @@ export interface JobData {
   activated?: boolean;
   /** Deposit: the head will no longer take it. */
   overdue?: boolean;
+  /** Deposit: the head has not taken it in time. It is followed on; the next one runs. */
+  stalled?: boolean;
   /** Recovery and fee refund: the deposit they are about, and the orders they give the fee back for. */
   depositTxId?: string;
   refunded?: string[];

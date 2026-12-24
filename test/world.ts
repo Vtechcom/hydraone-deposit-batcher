@@ -21,6 +21,7 @@ export const settings: ServiceSettings = {
   withdrawalsPerDay: 10,
   withdrawalBurst: 6,
   withdrawalRefillMs: 300_000,
+  depositStallMs: 600_000,
 };
 
 export class World {

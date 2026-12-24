@@ -40,19 +40,37 @@ const HISTORY_LIMIT = 200;
 
 const hydraAddress = (engine: Engine) => enterpriseAddress(engine.script.hydraDepositHash, true);
 
-/** A batch that no longer holds the next one back. */
-export const laneFree = (engine: Engine): boolean => engine.store.openJobs('deposit').every((j) => j.data.overdue);
+/** With this many stalled batches something is wrong with the head, and deposits pause. */
+export const MAX_STALLED = 2;
+
+export const stalledBatches = (engine: Engine): Job[] =>
+  engine.store.openJobs('deposit').filter((j) => j.data.stalled);
+
+/** No batch is being waited for, and not too many are stalled. */
+export const laneFree = (engine: Engine): boolean =>
+  stalledBatches(engine).length < MAX_STALLED &&
+  engine.store.openJobs('deposit').every((j) => j.data.overdue || j.data.stalled);
 
 /**
  * The head is taking a deposit, anybody's: a decommit sent now would be refused, and the
  * node would show it, signed, to its clients.
  */
-export const headBusy = (engine: Engine, pending: readonly string[]): boolean =>
-  engine.store.openJobs('deposit').some((j) => j.data.activated && !j.data.overdue) ||
-  pending.some(
-    (id) =>
-      engine.events.activated.has(id) && !engine.events.expired.has(id) && !engine.events.finalized.has(id),
-  );
+export const headBusy = (engine: Engine, pending: readonly string[]): boolean => {
+  const jobs = engine.store.openJobs('deposit');
+  if (jobs.some((j) => j.data.activated && !j.data.overdue && !j.data.stalled)) return true;
+  // The node skips a deposit it cannot take; neither ours nor a stranger's holds the head.
+  const stalled = new Set(jobs.filter((j) => j.data.stalled).map((j) => j.txId));
+  return pending.some((id) => {
+    const since = engine.events.activated.get(id);
+    return (
+      since !== undefined &&
+      engine.now() - since < engine.settings.depositStallMs &&
+      !stalled.has(id) &&
+      !engine.events.expired.has(id) &&
+      !engine.events.finalized.has(id)
+    );
+  });
+};
 
 const isRecovery = (tx: TxOnChain, commits: Commit[]): boolean =>
   commits.every(
@@ -188,9 +206,21 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
       engine.events.expired.has(job.txId) ||
       chainTime > job.data.deadline! - (depositPeriodMs ?? 0);
     const activated = engine.events.activated.has(job.txId) || job.data.activated === true;
-    if (overdue !== (job.data.overdue === true) || activated !== (job.data.activated === true)) {
+    // Activation counts from the upper bound of the batch. A head that is not open or not
+    // in sync takes nothing, which says nothing about this batch.
+    const { status, synced, depositActivationMs } = world.head;
+    const activation = job.data.deadline! - depositWindow(engine.script) + (depositActivationMs ?? 0);
+    const stalled =
+      job.data.stalled === true ||
+      (status === 'Open' && synced && chainTime > activation + engine.settings.depositStallMs);
+    if (
+      overdue !== (job.data.overdue === true) ||
+      activated !== (job.data.activated === true) ||
+      stalled !== (job.data.stalled === true)
+    ) {
       job.data.overdue = overdue;
       job.data.activated = activated;
+      job.data.stalled = stalled;
       engine.store.saveJob(job);
     }
     if (chainTime > job.data.deadline!) await recover(engine, world, job, deposit, commits);

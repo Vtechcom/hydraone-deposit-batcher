@@ -97,6 +97,7 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `WITHDRAWALS_PER_DAY` | no | Withdrawals of one key in 24 hours, 10. A withdrawal over it waits. |
 | `WITHDRAWAL_BATCHES_BURST` | no | Withdrawal batches the head may make at once, 6. |
 | `WITHDRAWAL_BATCH_REFILL_SECONDS` | no | Seconds until it may make one more, 300. Orders that are on L1 are batched once per this period. |
+| `DEPOSIT_STALL_SECONDS` | no | A deposit batch the head has not taken this long after its activation is stalled, 600. It is followed to its end while the next one runs; with two stalled, deposits pause. |
 | `SCRIPT_REFERENCE` | no | `txHash#index` of the reference script. Without it the service publishes one itself from the fee wallet. |
 | `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` | no | The compiled validator and its parameters, `contracts/plutus.json` and `contracts/preprod.json`. |
 | `CONTROL_PLANE_KEY_ID`, `CONTROL_PLANE_SECRET` | HydraOne only | The key the HydraOne portal signs the admin API with (secret: at least 16 characters). Without them the admin API answers 404, and every game and origin may deposit. |
@@ -118,7 +119,7 @@ Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_F
 
 **State.** `GET /v1/info` says whether deposits are paused. With the HydraOne connection, the signed `GET /v1/admin/status` also gives the head's status, the balances of the fee wallet and the fee pot, the running batch and warnings.
 
-**When deposits are paused.** The batcher stops taking new deposits when the fee wallet or the node's wallet is below its limit, the node is not in sync, the head is not `Open`, the node's deposit period does not fit the contract, or the head's `utxoCostPerByte` is below L1's. Withdrawals and refunds are still accepted. The logs and, if connected, the warnings of the status say which. Nothing needs to be done for players whose orders are waiting.
+**When deposits are paused.** The batcher stops taking new deposits when the fee wallet or the node's wallet is below its limit, the node is not in sync, the head is not `Open`, the node's deposit period does not fit the contract, the head's `utxoCostPerByte` is below L1's, or two deposit batches are stalled. Withdrawals and refunds are still accepted. The logs and, if connected, the warnings of the status say which. Nothing needs to be done for players whose orders are waiting.
 
 **Withdrawals in a rush.** Each withdrawal batch costs the node's wallet a decrement, and anybody who can reach the head can write an order into it. So the head has a budget: a quiet head pays out at once, and once the burst is used up orders gather into batches of 20, one per refill period, the keys with the fewest orders waiting going first. A waiting withdrawal can be taken back through `POST /v1/refunds`.
 

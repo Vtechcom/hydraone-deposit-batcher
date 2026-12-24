@@ -27,6 +27,8 @@ export interface CoreConfig {
   /** Decommits the head may make at once, and how long until it may make one more. */
   withdrawalBurst: number;
   withdrawalRefillMs: number;
+  /** A deposit the head has not taken this long after its activation is stalled. */
+  depositStallMs: number;
   scriptReference?: string;
   dataDir: string;
   blueprintPath: string;

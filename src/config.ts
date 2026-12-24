@@ -29,6 +29,8 @@ export interface Config {
   /** Decommits the head may make at once, and how long until it may make one more. */
   withdrawalBatchesBurst: number;
   withdrawalBatchRefillSeconds: number;
+  /** A deposit batch the head has not taken this long after its activation is stalled. */
+  depositStallSeconds: number;
   /** `txHash#index` of the reference script; null lets the core find or publish its own. */
   scriptReference: string | null;
   /** The compiled validator and its parameters. */
@@ -288,6 +290,7 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     withdrawalsPerDay: integer('WITHDRAWALS_PER_DAY', 10, 1, 100_000),
     withdrawalBatchesBurst: integer('WITHDRAWAL_BATCHES_BURST', 6, 1, 1000),
     withdrawalBatchRefillSeconds: integer('WITHDRAWAL_BATCH_REFILL_SECONDS', 300, 1, 86_400),
+    depositStallSeconds: integer('DEPOSIT_STALL_SECONDS', 600, 60, 86_400),
     scriptReference: reference || null,
     ...read.contract(),
     controlPlane,
@@ -330,6 +333,7 @@ export function coreConfig(config: Config): CoreConfig {
     withdrawalsPerDay: config.withdrawalsPerDay,
     withdrawalBurst: config.withdrawalBatchesBurst,
     withdrawalRefillMs: config.withdrawalBatchRefillSeconds * 1000,
+    depositStallMs: config.depositStallSeconds * 1000,
     ...(config.scriptReference !== null && { scriptReference: config.scriptReference }),
     dataDir: config.dataDir,
     blueprintPath: config.blueprintPath,

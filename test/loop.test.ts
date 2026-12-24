@@ -256,6 +256,48 @@ describe('a deposit the head did not take', () => {
   });
 });
 
+describe('a batch the head skips', () => {
+  it('stops holding the next one and withdrawals back after 10 minutes; two pause deposits', async () => {
+    world = new World();
+    await world.ready();
+    const who = world.join('withdrawer');
+    world.head.give(who.wallet, ada(10));
+    const stall = async (n: number) => {
+      const [id] = await world.waiting([world.join(n)]);
+      await world.run(2);
+      const job = world.jobs('deposit').find((j) => j.data.orders!.some((o) => o.ref === `${id}#0`))!;
+      world.head.activate(job.txId);
+      // The node cannot take it and goes on without it.
+      world.head.pending.get(job.txId)!.activated = false;
+      return { id: id!, job };
+    };
+    const first = await stall(1);
+    await world.withdraw(who, ada(4));
+    const [next] = await world.waiting([world.join(2)]);
+    await world.run(2);
+    expect(await world.status(next!)).toBe('waiting');
+    expect(world.head.decommits).toHaveLength(0);
+
+    world.chain.mine(700);
+    await world.run(3);
+    expect(await world.status(next!)).toBe('batched');
+    expect(world.head.decommits).toHaveLength(1);
+    expect(await world.status(first.id)).toBe('batched');
+
+    world.chain.mine(700);
+    await world.run(2);
+    expect((await world.service.info()).paused).toBe(true);
+    const warning = (await world.service.operatorStatus()).warnings.find((w) => w.code === 'stalled-batch');
+    expect(warning?.message).toContain('deposits are paused');
+
+    // Followed to its end: recovered, and deposits go on.
+    world.chain.now = first.job.data.deadline! + 1000;
+    world.chain.mine(1);
+    await world.run(4);
+    expect(await world.status(first.id)).toBe('returned');
+  });
+});
+
 describe('who batches', () => {
   it('is one process: a second one on the same database stands by', async () => {
     world = new World();

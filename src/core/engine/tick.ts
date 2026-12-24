@@ -23,7 +23,7 @@ import {
   type Engine,
   type World,
 } from './context.ts';
-import { followDeposits, giveFeesBack, rebuild, startDepositBatch } from './deposits.ts';
+import { followDeposits, giveFeesBack, MAX_STALLED, rebuild, stalledBatches, startDepositBatch } from './deposits.ts';
 import { discover, followPlayers } from './players.ts';
 import { followWithdrawals, startHeadWithdrawal, startL1Withdrawal } from './withdrawals.ts';
 
@@ -215,6 +215,18 @@ function survey(engine: Engine, world: World): void {
   }
 }
 
+function warnStalled(engine: Engine): void {
+  const stalled = stalledBatches(engine).map((j) => j.txId);
+  warn(
+    engine,
+    'stalled-batch',
+    stalled.length
+      ? `the head has not taken ${stalled.join(', ')}; it is recovered with its fees after its deadline` +
+          (stalled.length >= MAX_STALLED ? ': deposits are paused' : '')
+      : null,
+  );
+}
+
 const feeFund = (engine: Engine, world: World): bigint =>
   world.script.reduce((sum, u) => {
     const order = readOrder(u.datum);
@@ -239,6 +251,7 @@ export async function tick(engine: Engine): Promise<Seen | null> {
     });
 
     await attempt(engine, 'follow-deposits', () => followDeposits(engine, world));
+    warnStalled(engine);
     await attempt(engine, 'follow-withdrawals', () => followWithdrawals(engine, world));
     await attempt(engine, 'follow-players', () => followPlayers(engine, world));
     if (ready) {

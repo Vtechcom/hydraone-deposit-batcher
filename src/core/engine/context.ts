@@ -28,13 +28,16 @@ export interface EngineSettings {
   /** Decommits the head may make at once, and how long until it may make one more. */
   withdrawalBurst: number;
   withdrawalRefillMs: number;
+  /** A deposit the head has not taken this long after its activation is stalled. */
+  depositStallMs: number;
   /** Overrides where the reference script is looked for. */
   scriptReference?: string;
 }
 
 export interface HeadEvents {
   finalized: Set<string>;
-  activated: Set<string>;
+  /** When the node first said each deposit is active. */
+  activated: Map<string, number>;
   expired: Set<string>;
   /** When the node last said a decommit is done. */
   decommitFinalizedAt: number;
