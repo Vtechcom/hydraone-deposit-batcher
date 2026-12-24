@@ -15,6 +15,8 @@ import { readJson } from './blueprint.mjs';
 
 /** Preprod protocol parameters, epoch 333. */
 export const LIMITS = { mem: 16_500_000, steps: 10_000_000_000, size: 16_384 };
+/** Those of a head with the sample parameters of hydra-node (hydra-cluster/config). */
+export const HEAD_LIMITS = { mem: 14_000_000, steps: 10_000_000_000, size: 10_250 };
 const PRICES = { feePerByte: 44, feeFixed: 155_381, mem: 0.0577, step: 0.0000721, refScriptByte: 15, collateralPercent: 150n, coinsPerByte: 4310 };
 
 const big = (n) => C.BigNum.from_str(String(n));
@@ -146,8 +148,17 @@ const FEE = 1_500_000n;
 const SLOT = 142_400_000;
 const msOfSlot = (slot) => (slot + 1_655_683_200) * 1000;
 
+/**
+ * The names a batcher gives the commits: random transaction ids, sorted, then assigned to the
+ * rows in order.
+ */
+export const freshNames = (n) =>
+  Array.from({ length: n }, (_, i) => hash(`name-${i}`))
+    .sort()
+    .map((txHash) => ({ txHash, index: 0 }));
+
 /** `n` deposit orders and the fee pot into one Hydra deposit. */
-export function depositBatch(validator, n, { staked = true } = {}) {
+export function depositBatch(validator, n, { staked = true, names = freshNames(n) } = {}) {
   const address_ = scriptAddress(validator.hash);
   const orders = inOrder(
     Array.from({ length: n }, (_, i) => {
@@ -160,7 +171,7 @@ export function depositBatch(validator, n, { staked = true } = {}) {
   const sorted = inOrder([...orders, pot, plain('wallet', 200_000_000n)]);
   const leader = sorted.findIndex((u) => u.datum);
   const inputs = sorted.map((u, i) => (u.datum ? { ...u, redeemer: i === leader ? action.batchDeposit : action.join(leader) } : u));
-  const commits = orders.map((o) => ({ txHash: o.txHash, index: o.index, output: encode(payout(o.who.data, AMOUNT)) }));
+  const commits = orders.map((o, i) => ({ ...names[i], output: encode(payout(o.who.data, AMOUNT)) }));
   const deadline = msOfSlot(SLOT + 90) + 610_000;
   return evaluate({
     inputs,
@@ -197,16 +208,19 @@ export function withdrawBatch(validator, n, { staked = true } = {}) {
   });
 }
 
-/** Hydra's recovery of a deposit of `n` commits, which gives the money back after the deadline. */
-export function recovery(n, { staked = true } = {}) {
-  const orders = inOrder(Array.from({ length: n }, (_, i) => ({ txHash: hash(`order-${i}`), index: 0, who: player(i, staked) })));
-  const commits = orders.map((o) => ({ txHash: o.txHash, index: o.index, output: encode(payout(o.who.data, AMOUNT)) }));
+/**
+ * Hydra's recovery of a deposit of `n` commits, which gives the money back after the deadline.
+ * The outputs are in the order of the datum, which the increasing ids make Hydra's order too.
+ */
+export function recovery(n, { staked = true, names = freshNames(n) } = {}) {
+  const players = Array.from({ length: n }, (_, i) => player(i, staked));
+  const commits = players.map((who, i) => ({ ...names[i], output: encode(payout(who.data, AMOUNT)) }));
   const deadline = msOfSlot(SLOT);
   const total = AMOUNT * BigInt(n);
   const deposit = { txHash: hash('deposit'), index: 0, address: scriptAddress(hydraScript.hash), lovelace: total, datum: hydraDeposit(HEAD_ID, deadline, commits), redeemer: con(1, BigInt(n)) };
   return evaluate({
     inputs: [deposit, plain('payer', 50_000_000n)],
-    outputs: orders.map((o) => ({ address: o.who.address, lovelace: AMOUNT })),
+    outputs: players.map((who) => ({ address: who.address, lovelace: AMOUNT })),
     change: wallet,
     script: hydraScript.cbor,
     collateral: plain('collateral', 10_000_000n),
@@ -223,4 +237,11 @@ export function withdrawalMinimum(validator, staked) {
   return { order: minAda({ address: scriptAddress(validator.hash), datum }), payout: minAda({ address: who.address }) };
 }
 
-export const fits = (t) => t.mem <= LIMITS.mem && t.steps <= LIMITS.steps && t.size <= LIMITS.size;
+export const fits = (t, limits = LIMITS) => t.mem <= limits.mem && t.steps <= limits.steps && t.size <= limits.size;
+
+/**
+ * The most expensive names a batch can write for its recovery: ids of `length` bytes that only
+ * differ at the end, and indexes as large as they come.
+ */
+export const longNames = (n, length, index = 2n ** 64n - 1n) =>
+  Array.from({ length: n }, (_, i) => ({ txHash: 'ff'.repeat(length - 2) + i.toString(16).padStart(4, '0'), index }));

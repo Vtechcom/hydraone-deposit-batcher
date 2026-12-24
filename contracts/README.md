@@ -39,8 +39,8 @@ aiken blueprint address -i applied.json -m batcher -v batcher
 
 For preprod this gives (also in `preprod.json`):
 
-- Script hash `f8ac87be8bb3ce6e74487eb46410bf9fe601ef0f6154af37c2208970`
-- Address `addr_test1wru2epa73weuumn5fpltgeqsh707vq00pas4ftehcgsgjuq6cpev8`
+- Script hash `6f9d9e7d46f56c86f94c8530ea6b1ce64e327b5aab01e33b63019f3d`
+- Address `addr_test1wphem8nagm6kephefjznp6ntrnnyuvnmt24srcemvvqe70gjj8csa`
 
 ## Hydra version
 
@@ -63,15 +63,31 @@ Redeemers: 0 `BatchDeposit`, 1 `BatchWithdraw`, 2 `Join { leader }` (index of th
 `BatchDeposit`:
 
 - both validity bounds, with `upper + min_lock <= deadline <= lower + max_lock`;
+- `upper <= refund_after` of every order: until then only the batcher can use an order, afterwards only its owner;
 - `batcher` in the required signers of the transaction body;
 - output 0 is the Hydra deposit, output 1 the fee pot, both at the bare script address without a staking part;
-- every commit pays at least 1 ADA, to a `recipient` whose hashes are 28 bytes and whose staking part is not a pointer;
+- one commit per order, in the order of the inputs, paying `recipient` the value of the order less `fee`: at least 2 ADA, to an address whose hashes are 28 bytes and whose staking part is not a pointer;
+- the transaction ids of the commit names strictly increase from row to row, compared as bytes;
 - no other script is spent.
+
+### Names of the commits
+
+The `input` of a commit is the name the money gets in the head. It is free: it need not be the order's reference, and it must not be. The order is public as soon as it is in a block, and anybody can deposit under its reference first; the head then never takes a deposit that uses a name it already holds.
+
+The batcher draws one random 32-byte transaction id per row when it builds the batch, sorts them, assigns them to the rows in order, and uses index 0. Names must be fresh for every attempt and unpredictable. Once the transaction is sent they are public.
+
+Hydra's recovery sorts the commits by name before comparing them with its outputs. Because the ids increase, **the recovery outputs are the commits in the order of the datum**. The order also matters for cost: with names in the reverse order, or all equal, the recovery of 40 or 54 commits would exceed the memory budget of one transaction and the money could never be recovered. The contract refuses such a batch.
 
 `BatchWithdraw`: every order names the same `batcher`, who is in the required signers; output `i` pays order `i` in input order, exactly its value, without datum or reference script; no other script is spent.
 
 A withdrawal order needs at least **1,508,500** lovelace when `recipient` has a staking part and 1,340,410 without, with the Data encoding `serialiseData` gives (indefinite lists) and 4,310 lovelace per byte.
 
-## Limits on preprod
+## Limits
 
-With every player on an address with a staking part, one transaction holds **54 deposits** or **67 withdrawals**; execution memory is what runs out. A Hydra recovery of 54 commits uses 11% of the memory budget. `test/limits.test.mjs` checks these numbers.
+With every player on an address with a staking part:
+
+- One L1 transaction holds **53 deposits**; execution memory is what runs out. Its Hydra recovery uses 11% of the memory budget.
+- **67 withdrawals** is the number under L1 limits. A withdrawal batch runs in the head, under the head's parameters: with the sample parameters of hydra-node (10,250 bytes, 14 million memory) it holds **52**. Read the parameters of the head.
+- The head's `utxoCostPerByte` must not be below L1's. Otherwise an output can exist in the head that no L1 transaction can pay out, and the decrement or fanout that carries it fails.
+
+`test/limits.test.mjs` checks the L1 numbers; `pnpm measure` prints the others.
