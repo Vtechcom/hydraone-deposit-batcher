@@ -58,18 +58,22 @@ const url = (env: Env, name: string, protocols: string[]): string => {
 };
 
 /** A secret given in the variable itself, or in the file the `_FILE` variable names. */
-export function signerFrom(env: Env, name: string): Signer {
-  if (env[name]?.trim()) return loadSigner(env[name], name);
+export function secret(env: Env, name: string): string {
+  const direct = env[name]?.trim();
+  if (direct) return direct;
   const file = env[`${name}_FILE`]?.trim();
   if (!file) throw new Error(`${name} is not set (or ${name}_FILE)`);
   let text: string;
   try {
-    text = readFileSync(file, 'utf8');
+    text = readFileSync(file, 'utf8').trim();
   } catch {
     throw new Error(`${name}_FILE cannot be read`);
   }
-  return loadSigner(text, `${name}_FILE`);
+  if (!text) throw new Error(`${name}_FILE is empty`);
+  return text;
 }
+
+export const signerFrom = (env: Env, name: string): Signer => loadSigner(secret(env, name), name);
 
 /** The compiled validator and the parameters it is deployed with. */
 export const contractPaths = (env: Env) => ({
@@ -106,9 +110,9 @@ export function readCoreConfig(env: Env): CoreConfig {
   }
   return {
     nodeUrl: url(env, 'HYDRA_NODE_URL', ['http:', 'https:', 'ws:', 'wss:']),
-    nodeToken: required(env, 'HYDRA_NODE_TOKEN'),
+    nodeToken: secret(env, 'HYDRA_NODE_TOKEN'),
     l1Url: url(env, 'L1_API_URL', ['http:', 'https:']),
-    l1Key: required(env, 'L1_API_KEY'),
+    l1Key: secret(env, 'L1_API_KEY'),
     l1RequestsPerSecond: count(env, 'L1_REQUESTS_PER_SECOND', 4),
     batcher,
     operator,

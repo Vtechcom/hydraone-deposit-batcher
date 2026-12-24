@@ -53,7 +53,8 @@ export interface ServiceDeps {
   intervalMs?: number;
 }
 
-const STOP_MS = 25_000;
+/** Leaves the HTTP side time to drain within the 30 seconds of the container. */
+const STOP_MS = 10_000;
 /** How long a player has to sign. */
 const DEPOSIT_SIGN_SLOTS = 900;
 const SIGN_SLOTS = 600;
@@ -133,7 +134,7 @@ export class Service implements BatcherCore {
     this.#loop = this.#run();
   }
 
-  /** Within 30 seconds (spec §6.1): what a pass had not finished, the next start does. */
+  /** Bounded in time (spec §6.1): what a pass had not finished, the next start does. */
   async stop(): Promise<void> {
     this.#running = false;
     this.engine.stopping = true;
