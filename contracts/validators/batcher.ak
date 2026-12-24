@@ -1,14 +1,28 @@
 //// Batches players' money into a Hydra head and back out of it.
 ////
 //// One input of a batch (the leader) checks the whole transaction; every other
-//// script input only checks that such a leader is there (`Join`).
+//// script input only checks that such a leader is there (`Join`). The leader
+//// reads every input that carries this script, whatever its own redeemer is,
+//// so nothing can be spent beside a batch without being counted by it.
+////
+//// Parameters, in this order:
+////
+//// - `hydra_deposit`: hash of the Hydra deposit validator.
+//// - `min_lock`: the shortest time, in milliseconds after the upper validity
+////   bound of a batch, that the head has to take the deposit. It must exceed
+////   the deposit activation plus the deposit period of the head.
+//// - `max_lock`: the longest time, in milliseconds after the lower validity
+////   bound of a batch, that a deposit can keep money away from its owners.
 
 use aiken/builtin
 use aiken/collection/list
 use aiken/collection/pairs
 use aiken/crypto.{ScriptHash, VerificationKeyHash}
 use aiken/interval.{Finite}
-use cardano/address.{Address, Credential, Script, VerificationKey}
+use aiken/primitive/bytearray
+use cardano/address.{
+  Address, Credential, Inline, Pointer, Script, VerificationKey,
+}
 use cardano/assets.{PolicyId}
 use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Redeemer, Spend,
@@ -31,8 +45,13 @@ pub type Order {
     fee: Int,
     refund_after: Int,
   }
-  /// In the head: pay this out to `recipient` on L1.
-  Withdraw { owner: VerificationKeyHash, recipient: Address }
+  /// In the head: pay this out to `recipient` on L1. Only `batcher` may batch
+  /// it; `owner` can take it back at any time.
+  Withdraw {
+    owner: VerificationKeyHash,
+    recipient: Address,
+    batcher: VerificationKeyHash,
+  }
   /// The fees collected by one batcher, waiting for its operator.
   Fees { batcher: VerificationKeyHash, operator: VerificationKeyHash }
 }
@@ -58,7 +77,7 @@ pub type HydraDeposit {
   commits: List<Commit>,
 }
 
-validator batcher(hydra_deposit: ScriptHash, max_lock: Int) {
+validator batcher(hydra_deposit: ScriptHash, min_lock: Int, max_lock: Int) {
   spend(
     datum: Option<Order>,
     action: Action,
@@ -68,13 +87,8 @@ validator batcher(hydra_deposit: ScriptHash, max_lock: Int) {
     expect Some(order) = datum
     when action is {
       BatchDeposit ->
-        batch_deposit(order, own_ref, self, hydra_deposit, max_lock)
-      BatchWithdraw ->
-        batch_withdraw(
-          self.inputs,
-          self.outputs,
-          own_credential(self.inputs, own_ref),
-        )
+        batch_deposit(order, own_ref, self, hydra_deposit, min_lock, max_lock)
+      BatchWithdraw -> batch_withdraw(order, own_ref, self)
       Join { leader } -> join(order, own_ref, self, leader)
       Refund ->
         when order is {
@@ -136,6 +150,7 @@ fn batch_deposit(
   own_ref: OutputReference,
   self: Transaction,
   hydra_deposit: ScriptHash,
+  min_lock: Int,
   max_lock: Int,
 ) -> Bool {
   let (batcher, operator) =
@@ -149,8 +164,9 @@ fn batch_deposit(
   expect InlineDatum(raw) = deposit.datum
   expect HydraDeposit { head_id, deadline, commits }: HydraDeposit = raw
   expect Finite(from) = self.validity_range.lower_bound.bound_type
-  // hydra-node only sees a deposit that has an upper validity bound.
-  expect Finite(_) = self.validity_range.upper_bound.bound_type
+  // hydra-node dates a deposit at its upper validity bound, and only sees one
+  // that has it.
+  expect Finite(until) = self.validity_range.upper_bound.bound_type
   let tally =
     tally_deposits(
       self.inputs,
@@ -171,6 +187,8 @@ fn batch_deposit(
     deposit.reference_script == None,
     // Counted from the lower bound, which cannot be in the future.
     deadline <= from + max_lock,
+    // Leaves the head the time to take the deposit before it expires.
+    deadline >= until + min_lock,
     fund.address == address.from_script(own_hash),
     fund_lovelace >= tally.pot + tally.fees,
     fund.value == assets.from_lovelace(fund_lovelace),
@@ -221,6 +239,7 @@ fn tally_deposits(
               }
             expect fee >= 0
             expect amount >= min_payout
+            expect can_be_paid(recipient)
             expect head_id == head
             expect its_batcher == batcher
             expect its_operator == operator
@@ -264,20 +283,67 @@ fn tally_deposits(
   }
 }
 
+/// A deposit is recovered by producing every commit as a real output, byte for
+/// byte. The types alone let a datum carry an address that no output can have,
+/// such as a hash of the wrong length. hydra-node would not take that deposit
+/// and nothing could recover it, with everybody else's money in it.
+fn can_be_paid(recipient: Address) -> Bool {
+  and {
+    is_hash(recipient.payment_credential),
+    when recipient.stake_credential is {
+      None -> True
+      Some(Inline(credential)) -> is_hash(credential)
+      // Pointer numbers are unbounded here and bounded on the ledger.
+      Some(Pointer { .. }) -> False
+    },
+  }
+}
+
+fn is_hash(credential: Credential) -> Bool {
+  let hash =
+    when credential is {
+      VerificationKey(key) -> key
+      Script(script) -> script
+    }
+  bytearray.length(hash) == 28
+}
+
+/// Every order of the transaction names the batcher of the leader, who signs.
+/// Without that anybody who can reach the head could send an order back to its
+/// recipient there, and the withdrawal would never leave the head.
+fn batch_withdraw(
+  order: Order,
+  own_ref: OutputReference,
+  self: Transaction,
+) -> Bool {
+  expect Withdraw { batcher, .. } = order
+  and {
+    list.has(self.extra_signatories, batcher),
+    pays_withdrawals(
+      self.inputs,
+      self.outputs,
+      own_credential(self.inputs, own_ref),
+      batcher,
+    ),
+  }
+}
+
 /// Every order spent here, in the order of the inputs, is paid by one output.
 /// No other script may be spent: a Hydra recovery or fanout in the same
 /// transaction could otherwise count the same output as its own payout.
-fn batch_withdraw(
+fn pays_withdrawals(
   inputs: List<Input>,
   outputs: List<Output>,
   script: Credential,
+  batcher: VerificationKeyHash,
 ) -> Bool {
   when inputs is {
     [] -> True
     [Input { output, .. }, ..rest] ->
       if output.address.payment_credential == script {
         expect InlineDatum(raw) = output.datum
-        expect Withdraw { recipient, .. }: Order = raw
+        expect Withdraw { recipient, batcher: its_batcher, .. }: Order = raw
+        expect its_batcher == batcher
         expect [paid, ..others] = outputs
         expect
           paid == Output {
@@ -286,10 +352,10 @@ fn batch_withdraw(
             datum: NoDatum,
             reference_script: None,
           }
-        batch_withdraw(rest, others, script)
+        pays_withdrawals(rest, others, script, batcher)
       } else {
         expect VerificationKey(_) = output.address.payment_credential
-        batch_withdraw(rest, outputs, script)
+        pays_withdrawals(rest, outputs, script, batcher)
       }
   }
 }
@@ -320,7 +386,9 @@ const other: VerificationKeyHash =
 const tid: ByteArray =
   #"1100000000000000000000000000000000000000000000000000000000000000"
 
-const lock: Int = 10_000
+const min_lock: Int = 1_000
+
+const max_lock: Int = 10_000
 
 const fee: Int = 1_500_000
 
@@ -384,7 +452,7 @@ fn dep() -> Order {
 }
 
 fn wd() -> Order {
-  Withdraw { owner: usr, recipient: wallet() }
+  Withdraw { owner: usr, recipient: wallet(), batcher: bat }
 }
 
 fn fund() -> Order {
@@ -465,12 +533,13 @@ fn wtx(n: Int) -> Transaction {
     ..transaction.placeholder,
     inputs: list.map(idx, fn(i) { at_script(i, wd(), paid_out) }),
     outputs: list.map(idx, fn(_) { pay(paid_out) }),
+    extra_signatories: [bat],
     redeemers: redeemers(list.map(idx, ref), BatchWithdraw),
   }
 }
 
 fn run(order: Order, action: Action, at: Int, tx: Transaction) -> Bool {
-  batcher.spend(hyd, lock, Some(order), action, ref(at), tx)
+  batcher.spend(hyd, min_lock, max_lock, Some(order), action, ref(at), tx)
 }
 
 fn lead_deposit(tx: Transaction) -> Bool {
@@ -632,6 +701,18 @@ test deposit_rejects_a_negative_fee() fail {
   lead_deposit(first_order(order, paid_out - 1, commit(0, paid_out)))
 }
 
+test deposit_accepts_a_payout_of_exactly_the_minimum() {
+  let tx = first_order(dep(), fee + min_payout, commit(0, min_payout))
+  lead_deposit(
+    with_hydra(
+      tx,
+      fn(o) {
+        Output { ..o, value: assets.from_lovelace(2 * paid_out + min_payout) }
+      },
+    ),
+  )
+}
+
 test deposit_rejects_a_payout_below_the_minimum() fail {
   let tx = first_order(dep(), fee + min_payout - 1, commit(0, min_payout - 1))
   lead_deposit(
@@ -750,21 +831,32 @@ test deposit_rejects_a_reference_script_on_the_hydra_output() fail {
   )
 }
 
-test deposit_rejects_a_long_lock() fail {
+/// The fixture is valid from 100 to 500.
+fn with_deadline(tx: Transaction, deadline: Int) -> Transaction {
   let commits = list.map([0, 1, 2], fn(i) { commit(i, paid_out) })
-  lead_deposit(
-    with_hydra(dtx(3), fn(_) { hydra_output(3, commits, 100 + lock + 1) }),
-  )
+  with_hydra(tx, fn(_) { hydra_output(3, commits, deadline) })
+}
+
+test deposit_accepts_both_ends_of_the_lock() {
+  and {
+    lead_deposit(with_deadline(dtx(3), 500 + min_lock)),
+    lead_deposit(with_deadline(dtx(3), 100 + max_lock)),
+  }
+}
+
+test deposit_rejects_a_long_lock() fail {
+  lead_deposit(with_deadline(dtx(3), 100 + max_lock + 1))
+}
+
+test deposit_rejects_a_short_lock() fail {
+  lead_deposit(with_deadline(dtx(3), 500 + min_lock - 1))
 }
 
 /// The upper bound may be far away, so it must not extend the lock.
 test deposit_lock_counts_from_the_lower_bound() fail {
-  let commits = list.map([0, 1, 2], fn(i) { commit(i, paid_out) })
   let far =
     Transaction { ..dtx(3), validity_range: interval.between(100, 90_000) }
-  lead_deposit(
-    with_hydra(far, fn(_) { hydra_output(3, commits, 90_000 + lock) }),
-  )
+  lead_deposit(with_deadline(far, 90_000 + min_lock))
 }
 
 test deposit_needs_a_lower_bound() fail {
@@ -813,7 +905,183 @@ test deposit_needs_a_deposit() fail {
 }
 
 test spend_needs_a_datum() fail {
-  batcher.spend(hyd, lock, None, BatchDeposit, ref(0), dtx(3))
+  batcher.spend(hyd, min_lock, max_lock, None, BatchDeposit, ref(0), dtx(3))
+}
+
+// ---- recipients no output can have ----------------------------------------
+// Each batch is consistent in everything but the address itself: the commit
+// records exactly the output the datum asks for.
+
+fn batched_for(recipient: Address) -> Bool {
+  expect Deposit { .. } as order = dep()
+  let datum: Data = order
+  let fields = builtin.un_constr_data(datum).2nd
+  let address: Data = recipient
+  let moved: Data =
+    builtin.constr_data(
+      0,
+      [
+        builtin.head_list(fields),
+        address,
+        ..builtin.tail_list(builtin.tail_list(fields))
+      ],
+    )
+  let paid = Output(recipient, assets.from_lovelace(paid_out), NoDatum, None)
+  let tx = with_datum(dtx(3), 0, moved)
+  lead_deposit(
+    with_commits_on(
+      tx,
+      [
+        Commit(ref(0), builtin.serialise_data(paid)),
+        commit(1, paid_out),
+        commit(2, paid_out),
+      ],
+    ),
+  )
+}
+
+fn with_datum(tx: Transaction, at: Int, datum: Data) -> Transaction {
+  expect Some(input) = list.at(tx.inputs, at)
+  let changed =
+    Input {
+      ..input,
+      output: Output { ..input.output, datum: InlineDatum(datum) },
+    }
+  with_input(tx, at, changed)
+}
+
+fn with_commits_on(tx: Transaction, commits: List<Commit>) -> Transaction {
+  with_hydra(tx, fn(_) { hydra_output(3, commits, 9_000) })
+}
+
+fn key(hash: ByteArray) -> Address {
+  address.from_verification_key(hash)
+}
+
+test deposit_accepts_a_script_recipient() {
+  batched_for(address.from_script(other))
+}
+
+test deposit_rejects_a_payment_hash_of_the_wrong_length() fail {
+  batched_for(key(#"00"))
+}
+
+test deposit_rejects_a_stake_hash_of_the_wrong_length() fail {
+  batched_for(
+    Address(VerificationKey(usr), Some(address.Inline(VerificationKey(#"00")))),
+  )
+}
+
+test deposit_rejects_a_stake_pointer() fail {
+  batched_for(Address(VerificationKey(usr), Some(address.Pointer(1, 1, 1))))
+}
+
+// ---- datums of another shape ----------------------------------------------
+
+/// The datum of the first order with its fields passed through `change`.
+fn reshaped(change: fn(List<Data>) -> List<Data>) -> Transaction {
+  let datum: Data = dep()
+  let parts = builtin.un_constr_data(datum)
+  with_datum(dtx(3), 0, builtin.constr_data(parts.1st, change(parts.2nd)))
+}
+
+test deposit_accepts_the_datum_it_rebuilds() {
+  run(fund(), BatchDeposit, 3, reshaped(fn(fields) { fields }))
+}
+
+test deposit_rejects_a_datum_with_an_extra_field() fail {
+  run(
+    fund(),
+    BatchDeposit,
+    3,
+    reshaped(fn(fields) { list.push(fields, builtin.i_data(0)) }),
+  )
+}
+
+test deposit_rejects_a_datum_with_a_missing_field() fail {
+  run(fund(), BatchDeposit, 3, reshaped(fn(fields) { list.take(fields, 6) }))
+}
+
+/// Extra fields inside the address would end up in the commit, where no output
+/// could reproduce them.
+test deposit_rejects_an_extra_field_inside_the_recipient() fail {
+  let address: Data = wallet()
+  let parts = builtin.un_constr_data(address)
+  let longer =
+    builtin.constr_data(parts.1st, list.concat(parts.2nd, [builtin.i_data(0)]))
+  run(
+    fund(),
+    BatchDeposit,
+    3,
+    reshaped(
+      fn(fields) {
+        [
+          builtin.head_list(fields),
+          longer,
+          ..builtin.tail_list(builtin.tail_list(fields))
+        ]
+      },
+    ),
+  )
+}
+
+test deposit_rejects_an_order_with_a_datum_hash() fail {
+  let tx = dtx(3)
+  expect Some(first) = list.head(tx.inputs)
+  let hashed =
+    Input {
+      ..first,
+      output: Output { ..first.output, datum: transaction.DatumHash(tid) },
+    }
+  run(fund(), BatchDeposit, 3, with_input(tx, 0, hashed))
+}
+
+// ---- mixing ---------------------------------------------------------------
+
+/// A reference input is not spent, so it cannot stand behind a commit.
+test deposit_rejects_a_commit_for_a_reference_input() fail {
+  let tx = dtx(3)
+  expect Some(first) = list.head(tx.inputs)
+  lead_deposit_at(
+    1,
+    Transaction {
+      ..tx,
+      inputs: list.drop(tx.inputs, 1),
+      reference_inputs: [first],
+    },
+  )
+}
+
+fn lead_deposit_at(at: Int, tx: Transaction) -> Bool {
+  run(dep(), BatchDeposit, at, tx)
+}
+
+/// The leader counts a fee pot whatever its redeemer says, so collecting it
+/// beside a batch still leaves the fees to be put back.
+test deposit_counts_a_pot_collected_beside_it() fail {
+  let lead: Data = BatchDeposit
+  let collect: Data = CollectFees
+  let follow: Data = Join { leader: 0 }
+  let tx = dtx(2)
+  lead_deposit(
+    with_fund(
+      Transaction {
+        ..tx,
+        redeemers: [
+          Pair(Spend(ref(0)), lead),
+          Pair(Spend(ref(1)), follow),
+          Pair(Spend(ref(2)), collect),
+        ],
+        extra_signatories: [bat, opr],
+      },
+      fn(_) { fund_output(2 * fee) },
+    ),
+  )
+}
+
+test two_leaders_each_check_the_whole_batch() {
+  let tx = dtx(2)
+  lead_deposit(tx) && lead_deposit_at(1, tx)
 }
 
 // ---- BatchWithdraw --------------------------------------------------------
@@ -821,6 +1089,25 @@ test spend_needs_a_datum() fail {
 test withdraw_ok() {
   let tx = wtx(3)
   lead_withdraw(tx) && run(wd(), Join { leader: 0 }, 2, tx)
+}
+
+test withdraw_needs_the_batcher() fail {
+  lead_withdraw(Transaction { ..wtx(3), extra_signatories: [usr] })
+}
+
+test withdraw_rejects_an_order_of_another_batcher() fail {
+  let theirs = Withdraw { owner: usr, recipient: wallet(), batcher: other }
+  let tx = with_input(wtx(3), 1, at_script(1, theirs, paid_out))
+  lead_withdraw(Transaction { ..tx, extra_signatories: [bat, other] })
+}
+
+test withdraw_cannot_be_led_by_a_fee_pot() fail {
+  run(
+    fund(),
+    BatchWithdraw,
+    0,
+    with_input(wtx(3), 0, at_script(0, fund(), paid_out)),
+  )
 }
 
 test withdraw_rejects_a_short_payout() fail {
@@ -992,62 +1279,21 @@ test collect_is_not_for_withdrawals() fail {
   run(wd(), CollectFees, 0, signed(opr, 0))
 }
 
-// ---- cost -----------------------------------------------------------------
-// `_base` builds the fixture only; subtract it from `_lead` and `_join`.
+// ---- largest batches -------------------------------------------------------
+// The sizes that fit one transaction on preprod; test/limits.test.mjs measures
+// them on the whole transaction.
 
-test cost_d01_base() {
-  dtx(1).fee == 0
+test largest_deposit_batch() {
+  let tx = dtx(54)
+  lead_deposit(tx) && run(dep(), Join { leader: 0 }, 53, tx) && run(
+    fund(),
+    Join { leader: 0 },
+    54,
+    tx,
+  )
 }
 
-test cost_d01_lead() {
-  dtx(1).fee == 0 && lead_deposit(dtx(1))
-}
-
-test cost_d01_join() {
-  dtx(1).fee == 0 && run(fund(), Join { leader: 0 }, 1, dtx(1))
-}
-
-test cost_d10_base() {
-  let tx = dtx(10)
-  tx.fee == 0
-}
-
-test cost_d10_lead() {
-  let tx = dtx(10)
-  tx.fee == 0 && lead_deposit(tx)
-}
-
-test cost_d10_join() {
-  let tx = dtx(10)
-  tx.fee == 0 && run(dep(), Join { leader: 0 }, 5, tx)
-}
-
-test cost_d20_base() {
-  let tx = dtx(20)
-  tx.fee == 0
-}
-
-test cost_d20_lead() {
-  let tx = dtx(20)
-  tx.fee == 0 && lead_deposit(tx)
-}
-
-test cost_d20_join() {
-  let tx = dtx(20)
-  tx.fee == 0 && run(dep(), Join { leader: 0 }, 10, tx)
-}
-
-test cost_d40_base() {
-  let tx = dtx(40)
-  tx.fee == 0
-}
-
-test cost_d40_lead() {
-  let tx = dtx(40)
-  tx.fee == 0 && lead_deposit(tx)
-}
-
-test cost_d40_join() {
-  let tx = dtx(40)
-  tx.fee == 0 && run(dep(), Join { leader: 0 }, 20, tx)
+test largest_withdrawal_batch() {
+  let tx = wtx(67)
+  lead_withdraw(tx) && run(wd(), Join { leader: 0 }, 66, tx)
 }
