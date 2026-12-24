@@ -146,12 +146,30 @@ describe('revisions', () => {
       [listed('demo-game', 2, { origins: ['null'] })],
       [listed('demo-game', 2, { revision: '2' })],
       [listed('demo-game', 2, { enabled: undefined })],
-      [listed('demo-game', 2, { extra: true })],
     ]) {
       const answer = await putAll(service, games);
       expect([answer.status, codeOf(answer)]).toEqual([400, 'BAD_REQUEST']);
     }
     expect(service.registry!.get('demo-game')).toMatchObject({ revision: 1 });
+  });
+});
+
+describe('fields this batcher does not know', () => {
+  it('are ignored, so that the portal can add one', async () => {
+    const service = await startService();
+    const one = await service.admin('PUT', '/v1/admin/games/demo-game', game(1, { added: 'later' }));
+    expect(one.status).toBe(200);
+    const all = await service.admin('PUT', '/v1/admin/games', {
+      games: [listed('demo-game', 2, { added: { later: true } })],
+      generatedAt: 1,
+    });
+    expect(all.status).toBe(200);
+    expect(service.registry!.get('demo-game')).toEqual({
+      studioId: STUDIO,
+      enabled: true,
+      origins: [ORIGIN],
+      revision: 2,
+    });
   });
 });
 
@@ -170,6 +188,15 @@ describe('answers', () => {
       feeFundLovelace: null,
       runningBatch: { kind: 'deposit', txId: 'ab'.repeat(32), orders: 2, since: '2027-01-01T00:00:00.000Z' },
       warnings: ['LOW_FEE_WALLET: The fee wallet is low.'],
+    });
+  });
+
+  it('adds the warnings of this side to the core’s', async () => {
+    const service = await startService({
+      warnings: () => [{ code: 'WEBHOOK_DELIVERY', message: 'One event was given up.' }],
+    });
+    expect((await service.admin('GET', '/v1/admin/status')).body).toMatchObject({
+      warnings: ['LOW_FEE_WALLET: The fee wallet is low.', 'WEBHOOK_DELIVERY: One event was given up.'],
     });
   });
 

@@ -5,7 +5,7 @@
 import { createServer, type Server } from 'node:http';
 import type { Config } from '../config.ts';
 import type { GameRegistry } from '../games/registry.ts';
-import type { BatcherCore } from '../ports.ts';
+import type { BatcherCore, OperatorWarning } from '../ports.ts';
 import { handleAdmin, type AdminApi } from './admin-api.ts';
 import { createRateLimiter } from './limits.ts';
 import { handlePublic, type PublicApi } from './public-api.ts';
@@ -17,14 +17,16 @@ export interface ServerOptions {
   /** The games registry; used only with the portal's key configured. */
   registry: GameRegistry | null;
   logError: (error: unknown) => void;
+  /** Added to the warnings of the operator status. */
+  warnings?: () => OperatorWarning[];
   now?: () => number;
 }
 
-export function createApiServer({ core, config, registry, logError, now = Date.now }: ServerOptions): Server {
+export function createApiServer(options: ServerOptions): Server {
+  const { core, config, registry, logError, warnings = () => [], now = Date.now } = options;
   const { controlPlane, trustedProxyHeader, rateLimit } = config;
   const publicApi: PublicApi = {
     core,
-    registry: controlPlane ? registry : null,
     trustedProxyHeader,
     byClient: createRateLimiter(rateLimit.ipPerMinute, now),
     // Apart, so that asking for deposits in someone's name does not stop their withdrawals.
@@ -35,6 +37,7 @@ export function createApiServer({ core, config, registry, logError, now = Date.n
   const adminApi: AdminApi = {
     core,
     admin: controlPlane && registry ? { ...controlPlane, registry } : null,
+    warnings,
     now,
     logError,
   };

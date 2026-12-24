@@ -4,8 +4,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { GameRegistry, ListedGame, SeenSignature } from '../games/registry.ts';
-import type { BatcherCore } from '../ports.ts';
-import { objectWith, parseJson, readBody, requireJsonType, SLUG, stringMatching } from './input.ts';
+import type { BatcherCore, OperatorWarning } from '../ports.ts';
+import { jsonObject, parseJson, readBody, requireJsonType, SLUG, stringMatching } from './input.ts';
 import { badRequest, HttpError, notFound, sendError, sendJson, unavailable } from './respond.ts';
 import { statsJson, statusJson } from './serialize.ts';
 
@@ -18,6 +18,8 @@ export interface AdminApi {
   core: BatcherCore;
   /** Null without the portal's key: the whole group then answers 404. */
   admin: { keyId: string; secret: string; registry: GameRegistry } | null;
+  /** What this side of the service has to tell the operator, next to the core's warnings. */
+  warnings: () => OperatorWarning[];
   now: () => number;
   logError: (error: unknown) => void;
 }
@@ -62,8 +64,8 @@ async function authenticate(
   return { body, seen: { signature, expiresAt: (Number(timestamp) + TOLERANCE_SECONDS) * 1000 } };
 }
 
-const GAME_FIELDS = ['studioId', 'enabled', 'origins', 'revision'];
-
+// A field nobody here knows is ignored, so that the portal can add one without breaking a
+// batcher that is not upgraded yet. A known field of the wrong type, or missing, is refused.
 function gameOf(slug: string, value: Record<string, unknown>): ListedGame {
   const { enabled, origins, revision } = value;
   const studioId = stringMatching(value['studioId'], /^[A-Za-z0-9_-]{1,64}$/, '"studioId" must be an id.');
@@ -80,10 +82,10 @@ function gameOf(slug: string, value: Record<string, unknown>): ListedGame {
 }
 
 function gameList(value: unknown): ListedGame[] {
-  const { games } = objectWith(value, ['games']);
+  const { games } = jsonObject(value);
   if (!Array.isArray(games) || games.length > MAX_GAMES) throw badRequest('"games" must be a list.');
   const list = games.map((entry: unknown) => {
-    const game = objectWith(entry, ['slug', ...GAME_FIELDS], 'A game');
+    const game = jsonObject(entry, 'A game');
     return gameOf(stringMatching(game['slug'], SLUG, '"slug" must be the slug of a game.'), game);
   });
   if (new Set(list.map((game) => game.slug)).size !== list.length) throw badRequest('A game is listed twice.');
@@ -100,7 +102,10 @@ async function route(
 ): Promise<unknown> {
   const { method } = request;
   if (method === 'GET') {
-    if (path === '/v1/admin/status') return statusJson(await api.core.operatorStatus());
+    if (path === '/v1/admin/status') {
+      const status = await api.core.operatorStatus();
+      return statusJson({ ...status, warnings: [...status.warnings, ...api.warnings()] });
+    }
     const stats = /^\/v1\/admin\/games\/([^/]*)\/stats$/.exec(path);
     if (stats) {
       const slug = stringMatching(stats[1], SLUG, 'Not the slug of a game.');
@@ -116,7 +121,7 @@ async function route(
     const json = parseJson(body);
     if (one) {
       const slug = stringMatching(one[1], SLUG, 'Not the slug of a game.');
-      registry.put(gameOf(slug, objectWith(json, GAME_FIELDS)), seen);
+      registry.put(gameOf(slug, jsonObject(json)), seen);
     } else {
       registry.replace(gameList(json), seen);
     }

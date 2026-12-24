@@ -2,7 +2,6 @@
 // by their signature and by the contract.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { GameRegistry } from '../games/registry.ts';
 import { BatcherError, type BatcherCore } from '../ports.ts';
 import { objectWith, parseJson, readBody, requireJsonType, SLUG, stringMatching, TX_ID, type JsonObject } from './input.ts';
 import { clientAddress, type RateLimiter } from './limits.ts';
@@ -15,8 +14,6 @@ const TRANSACTION_BODY = 128 * 1024;
 
 export interface PublicApi {
   core: BatcherCore;
-  /** Null when the batcher is not connected to HydraOne: then every origin may deposit. */
-  registry: GameRegistry | null;
   trustedProxyHeader: string | null;
   byClient: RateLimiter;
   depositsByWallet: RateLimiter;
@@ -26,6 +23,8 @@ export interface PublicApi {
 
 interface Call {
   request: IncomingMessage;
+  /** Who sent it, as the rate limits count clients. */
+  client: string;
   query: URLSearchParams;
   param: string;
 }
@@ -33,8 +32,6 @@ interface Call {
 interface Route {
   method: 'GET' | 'POST';
   path: RegExp;
-  /** `games`: only the origins of enabled games. Everything else is open to every origin. */
-  cors: 'any' | 'games';
   handle: (api: PublicApi, call: Call) => Promise<unknown>;
 }
 
@@ -45,6 +42,12 @@ function walletAddress(value: unknown): string {
   }
   return value;
 }
+
+/**
+ * A wallet's address is public, so its limit counts per client: somebody else asking in its name
+ * uses up their own share and not the player's.
+ */
+const walletKey = (client: string, address: string) => `${client} ${address}`;
 
 function lovelace(value: unknown): bigint {
   return BigInt(stringMatching(value, /^(0|[1-9]\d{0,18})$/, 'Amounts are lovelace, as a string of digits.'));
@@ -64,20 +67,18 @@ const ROUTES: Route[] = [
   {
     method: 'GET',
     path: /^\/v1\/info$/,
-    cors: 'any',
     handle: async ({ core }) => infoJson(await core.info()),
   },
   {
     method: 'POST',
     path: /^\/v1\/deposits$/,
-    cors: 'games',
-    async handle({ core, depositsByWallet }, { request }) {
+    async handle({ core, depositsByWallet }, { request, client }) {
       const body = await jsonBody(request, ['address', 'amount', 'game']);
       const address = walletAddress(body['address']);
       const amount = lovelace(body['amount']);
       const { origin } = request.headers;
       const deposit = { address, amount, ...game(body), ...(origin === undefined ? {} : { origin }) };
-      depositsByWallet.take(address);
+      depositsByWallet.take(walletKey(client, address));
       // The core asks `GameGate` whether this game and origin may deposit.
       return depositJson(await core.buildDeposit(deposit));
     },
@@ -85,20 +86,18 @@ const ROUTES: Route[] = [
   {
     method: 'POST',
     path: /^\/v1\/withdrawals$/,
-    cors: 'any',
-    async handle({ core, withdrawalsByWallet }, { request }) {
+    async handle({ core, withdrawalsByWallet }, { request, client }) {
       const body = await jsonBody(request, ['address', 'amount', 'game']);
       const address = walletAddress(body['address']);
       const amount = body['amount'] === 'all' ? 'all' : lovelace(body['amount']);
       const withdrawal = { address, amount, ...game(body) } as const;
-      withdrawalsByWallet.take(address);
+      withdrawalsByWallet.take(walletKey(client, address));
       return builtJson(await core.buildWithdrawal(withdrawal));
     },
   },
   {
     method: 'POST',
     path: /^\/v1\/refunds$/,
-    cors: 'any',
     async handle({ core }, { request }) {
       const body = await jsonBody(request, ['ref']);
       const ref = stringMatching(body['ref'], /^[0-9a-f]{64}#(0|[1-9]\d{0,4})$/, '"ref" must be txHash#index.');
@@ -108,7 +107,6 @@ const ROUTES: Route[] = [
   {
     method: 'POST',
     path: /^\/v1\/transactions\/([^/]*)\/submit$/,
-    cors: 'any',
     async handle({ core }, { request, param }) {
       const txId = stringMatching(param, TX_ID, 'A transaction id is 64 lower case hex characters.');
       const body = await jsonBody(request, ['txCbor'], TRANSACTION_BODY);
@@ -120,7 +118,6 @@ const ROUTES: Route[] = [
   {
     method: 'GET',
     path: /^\/v1\/transfers\/([^/]*)$/,
-    cors: 'any',
     async handle({ core }, { param }) {
       const transfer = await core.transfer(
         stringMatching(param, TX_ID, 'A transaction id is 64 lower case hex characters.'),
@@ -132,7 +129,6 @@ const ROUTES: Route[] = [
   {
     method: 'GET',
     path: /^\/v1\/transfers$/,
-    cors: 'any',
     async handle({ core }, { query }) {
       const [first, ...rest] = [...query];
       if (first?.[0] !== 'address' || rest.length > 0) throw badRequest('Expected ?address=.');
@@ -160,16 +156,9 @@ export async function handlePublic(
       }
     }
 
-    // CORS headers go on first, so that a page can also read why it was refused.
-    const { origin } = request.headers;
-    if (route?.cors === 'games' && api.registry) {
-      response.setHeader('vary', 'Origin');
-      if (origin !== undefined && api.registry.hasEnabledOrigin(origin)) {
-        response.setHeader('access-control-allow-origin', origin);
-      }
-    } else {
-      response.setHeader('access-control-allow-origin', '*');
-    }
+    // Every origin, and before anything can fail, so that a page can read why it was refused.
+    // Which game may deposit is `GameGate`'s to say; CORS would only hide its answer.
+    response.setHeader('access-control-allow-origin', '*');
     if (!route) throw notFound();
 
     if (request.method === 'OPTIONS') {
@@ -186,10 +175,12 @@ export async function handlePublic(
         allow: `${route.method}, OPTIONS`,
       });
     }
-    api.byClient.take(clientAddress(request, api.trustedProxyHeader));
+    const client = clientAddress(request, api.trustedProxyHeader);
+    api.byClient.take(client);
     if (!api.core.isActive()) throw unavailable();
 
-    sendJson(response, 200, await route.handle(api, { request, query: new URLSearchParams(query), param }));
+    const call = { request, client, query: new URLSearchParams(query), param };
+    sendJson(response, 200, await route.handle(api, call));
   } catch (error) {
     sendError(response, error, api.logError);
   }

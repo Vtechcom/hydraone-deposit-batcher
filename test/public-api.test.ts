@@ -23,7 +23,7 @@ describe('deposits by game and origin', () => {
 
     const ok = await service.post('/v1/deposits', deposit('demo-game'), { origin: GAME_ORIGIN });
     expect(ok.status).toBe(200);
-    expect(ok.headers[allowed]).toBe(GAME_ORIGIN);
+    expect(ok.headers[allowed]).toBe('*');
     expect(ok.body).toEqual({
       txCbor: '84a0',
       txId: TX,
@@ -44,23 +44,22 @@ describe('deposits by game and origin', () => {
     ] as const) {
       const answer = await service.post('/v1/deposits', deposit(slug), origin ? { origin } : {});
       expect([slug, origin, answer.status, codeOf(answer)]).toEqual([slug, origin, 403, 'GAME_NOT_ENABLED']);
+      // The page can read why it was refused.
+      expect(answer.headers[allowed]).toBe('*');
     }
   });
 
-  it('opens the CORS of deposits only to origins of enabled games', async () => {
+  it('lets a page of any origin ask, also for a game that is switched off', async () => {
     const service = await startService();
-    register(service, 'demo-game', [GAME_ORIGIN]);
-    register(service, 'off-game', ['https://off.example.com'], false);
-    const open = await preflight(service, '/v1/deposits', GAME_ORIGIN);
-    expect(open.status).toBe(204);
-    expect(open.headers).toMatchObject({
-      [allowed]: GAME_ORIGIN,
-      vary: 'Origin',
-      'access-control-allow-headers': 'Content-Type',
-      'access-control-allow-methods': 'POST',
-    });
-    for (const origin of ['https://off.example.com', 'https://evil.test', 'null']) {
-      expect((await preflight(service, '/v1/deposits', origin)).headers[allowed]).toBeUndefined();
+    register(service, 'off-game', [], false);
+    for (const origin of [GAME_ORIGIN, 'https://evil.test', 'null']) {
+      const answer = await preflight(service, '/v1/deposits', origin);
+      expect(answer.status).toBe(204);
+      expect(answer.headers).toMatchObject({
+        [allowed]: '*',
+        'access-control-allow-headers': 'Content-Type',
+        'access-control-allow-methods': 'POST',
+      });
     }
   });
 
@@ -202,7 +201,7 @@ describe('rate limits', () => {
   const withdraw = (service: Service, address: string, headers = {}) =>
     service.post('/v1/withdrawals', { address, amount: 'all' }, headers);
 
-  it('count each wallet address, and a minute later start again', async () => {
+  it('count each wallet address for one client, and a minute later start again', async () => {
     const service = await startService({ addressPerMinute: 2, time: 60_000 });
     expect((await withdraw(service, ADDRESS)).status).toBe(200);
     expect((await withdraw(service, ADDRESS)).status).toBe(200);
@@ -211,6 +210,14 @@ describe('rate limits', () => {
     expect((await withdraw(service, OTHER_ADDRESS)).status).toBe(200);
     service.clock.time += 60_000;
     expect((await withdraw(service, ADDRESS)).status).toBe(200);
+  });
+
+  it('do not let somebody else use up a player’s withdrawals', async () => {
+    const service = await startService({ addressPerMinute: 1, trustedProxyHeader: 'x-forwarded-for' });
+    const from = (client: string) => withdraw(service, ADDRESS, { 'x-forwarded-for': client });
+    expect((await from('198.51.100.9')).status).toBe(200);
+    expect((await from('198.51.100.9')).status).toBe(429);
+    expect((await from('203.0.113.1')).status).toBe(200);
   });
 
   it('keep deposits asked for in a name apart from that wallet’s withdrawals', async () => {

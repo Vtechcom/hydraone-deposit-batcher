@@ -29,8 +29,6 @@ export interface GameRegistry {
   replace(games: ListedGame[], seen?: SeenSignature): void;
   /** Whether a request with this signature was applied already. */
   wasApplied(signature: string, now: number): boolean;
-  /** Whether any enabled game is served from this origin. */
-  hasEnabledOrigin(origin: string): boolean;
   close(): void;
 }
 
@@ -75,10 +73,6 @@ export function openGameRegistry(path: string): GameRegistry {
   const remember = db.prepare('INSERT OR REPLACE INTO applied_requests (signature, expires_at) VALUES (?, ?)');
   const forget = db.prepare('DELETE FROM applied_requests WHERE expires_at < ?');
   const applied = db.prepare('SELECT 1 FROM applied_requests WHERE signature = ? AND expires_at >= ?');
-  const enabledOrigin = db.prepare(`
-    SELECT 1 FROM games, json_each(games.origins) AS origin
-    WHERE games.enabled = 1 AND origin.value = ? LIMIT 1
-  `);
 
   const write = (game: ListedGame) =>
     upsert.run(game.slug, game.studioId, game.enabled ? 1 : 0, JSON.stringify(game.origins), game.revision);
@@ -119,7 +113,6 @@ export function openGameRegistry(path: string): GameRegistry {
       });
     },
     wasApplied: (signature, now) => applied.get(signature, now) !== undefined,
-    hasEnabledOrigin: (origin) => enabledOrigin.get(origin) !== undefined,
     close: () => db.close(),
   };
 }

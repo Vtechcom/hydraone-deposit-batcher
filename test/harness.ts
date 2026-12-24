@@ -5,6 +5,7 @@ import type { Config } from '../src/config.ts';
 import { createGameGate, openGameRegistry, type GameRegistry } from '../src/games/registry.ts';
 import { signAdminRequest } from '../src/http/admin-api.ts';
 import { createApiServer } from '../src/http/server.ts';
+import type { OperatorWarning } from '../src/ports.ts';
 import { createFakeCore, type FakeCore } from './fake-core.ts';
 
 export const KEY_ID = 'control-plane-test';
@@ -50,6 +51,7 @@ export interface ServiceOptions {
   ipPerMinute?: number;
   addressPerMinute?: number;
   time?: number;
+  warnings?: () => OperatorWarning[];
 }
 
 export async function startService(options: ServiceOptions = {}): Promise<Service> {
@@ -68,6 +70,7 @@ export async function startService(options: ServiceOptions = {}): Promise<Servic
     config,
     registry,
     logError: (error) => errors.push(error),
+    ...(options.warnings ? { warnings: options.warnings } : {}),
     now: () => clock.time,
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

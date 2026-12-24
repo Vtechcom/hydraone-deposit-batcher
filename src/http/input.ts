@@ -1,5 +1,4 @@
-// Reading what a caller sends. Bodies are limited in size, and a body with a field that is not
-// expected, or of the wrong type, is refused.
+// Reading what a caller sends. Bodies are limited in size.
 
 import type { IncomingMessage } from 'node:http';
 import { badRequest, HttpError } from './respond.ts';
@@ -41,13 +40,18 @@ export type JsonObject = Record<string, unknown>;
 const isObject = (value: unknown): value is JsonObject =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** `value` as an object with no other fields than `fields`. */
-export function objectWith(value: unknown, fields: string[], what = 'The body'): JsonObject {
+export function jsonObject(value: unknown, what = 'The body'): JsonObject {
   if (!isObject(value)) throw badRequest(`${what} must be a JSON object.`);
-  if (Object.keys(value).some((key) => !fields.includes(key))) {
-    throw badRequest(`${what} has a field that is not expected; expected: ${fields.join(', ')}.`);
-  }
   return value;
+}
+
+/** `value` as an object with no other fields than `fields`, as the player API takes them. */
+export function objectWith(value: unknown, fields: string[]): JsonObject {
+  const object = jsonObject(value);
+  if (Object.keys(object).some((key) => !fields.includes(key))) {
+    throw badRequest(`The body has a field that is not expected; expected: ${fields.join(', ')}.`);
+  }
+  return object;
 }
 
 export function parseJson(body: Buffer): unknown {
