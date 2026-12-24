@@ -1,0 +1,13 @@
+node_modules/
+dist/
+build/
+*.log
+.env
+.env.*
+!.env.example
+*.sk
+*.skey
+*.db
+*.db-*
+docs/internal/
+.DS_Store
