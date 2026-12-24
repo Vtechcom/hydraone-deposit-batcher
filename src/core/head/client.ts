@@ -40,6 +40,12 @@ const STATUSES: Record<string, HeadStatus> = {
   HeadIsFinalized: 'Idle',
 };
 
+/**
+ * Messages that may change what there is to do. The others, the snapshot of every
+ * transaction in the head among them, would make the loop read the chain all the time.
+ */
+const WAKING = new Set(['Greetings', 'NodeSynced', 'NodeUnsynced', 'CommitRecorded', 'CommitRecovered', ...Object.keys(STATUSES)]);
+
 /** Durations come as seconds, as a number or as `"300s"`. */
 const millis = (value: number | string | undefined): number | null => {
   const seconds = Number(String(value ?? '').replace(/s$/, ''));
@@ -151,7 +157,7 @@ export function createHeadClient(options: HeadOptions): HeadApi {
       const tx = message.decommitTx;
       const txId = tx?.txId ?? (tx?.cborHex ? txIdOf(tx.cborHex) : '');
       listener({ tag, txId, reason: message.decommitInvalidReason?.tag ?? 'unknown' });
-    } else if (tag !== 'PostTxOnChainFailed' && tag !== 'TxValid' && tag !== 'TxInvalid') {
+    } else if (WAKING.has(tag)) {
       listener({ tag: 'Changed' });
     }
   }

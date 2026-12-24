@@ -42,13 +42,17 @@ export async function collectFees(input: {
   const batcher = enterpriseAddress(chosen[0]!.order.batcher);
   const reference = (await chain.utxos(batcher)).find((u) => u.refScriptHash === script.hash);
   const tip = await chain.tip();
+  const funds = (await chain.utxos(operator.address)).filter(isSpendableFunds);
+  if (funds.reduce((s, u) => s + u.lovelace, 0n) < 2_000_000n) {
+    return print(`Put at least 2 ADA at ${operator.address} first: it pays the network fee and is the collateral.`);
+  }
   const tx = buildCollect({
     script,
     ...(reference && { referenceScript: { ...reference, refScript: script.cbor } }),
     params: await chain.params(),
     pots: chosen.map((c) => c.u),
     operator,
-    funds: (await chain.utxos(operator.address)).filter(isSpendableFunds),
+    funds,
     destination: input.destination,
     validTo: Math.max(tip.slot, msToSlot(Date.now())) + VALID_SLOTS,
   });
