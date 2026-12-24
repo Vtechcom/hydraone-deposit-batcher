@@ -2,10 +2,10 @@
 import { beforeAll, describe, expect, test } from 'vitest';
 
 import { applied, readJson } from '../tools/blueprint.mjs';
-import { depositBatch, fits, recovery, withdrawBatch, withdrawalMinimum } from '../tools/tx.mjs';
+import { depositBatch, fits, longNames, recovery, withdrawBatch, withdrawalMinimum } from '../tools/tx.mjs';
 
 // Players with a staking part, which makes commits and datums larger.
-const DEPOSITS = 54;
+const DEPOSITS = 53;
 const WITHDRAWALS = 67;
 
 describe('limits', { timeout: 180_000 }, () => {
@@ -19,8 +19,10 @@ describe('limits', { timeout: 180_000 }, () => {
     expect(fits(depositBatch(validator, DEPOSITS + 1))).toBe(false);
   });
 
-  test('the largest deposit batch can still be recovered', () => {
+  test('the largest deposit batch can still be recovered, outputs in datum order', () => {
     expect(fits(recovery(DEPOSITS))).toBe(true);
+    // Also with the longest ids a key could write into the rows of one batch.
+    expect(fits(recovery(DEPOSITS, { names: longNames(DEPOSITS, 300) }))).toBe(true);
   });
 
   test(`a batch of ${WITHDRAWALS} withdrawals fits and one more does not`, () => {

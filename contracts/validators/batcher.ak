@@ -31,8 +31,10 @@ use cardano/transaction.{
 
 /// Every payout must be at least this much. A Hydra deposit can only be
 /// recovered by reproducing each output exactly, so a payout below the minimum
-/// ADA of an L1 output would lock the whole deposit for good.
-const min_payout: Int = 1_000_000
+/// ADA of an L1 output would lock the whole deposit for good. An output to an
+/// address with a staking part needs about 0.97 ADA today, so this holds until
+/// the price of a byte of the ledger doubles.
+const min_payout: Int = 2_000_000
 
 pub type Order {
   /// On L1: move this into head `head_id`, for `recipient`.
@@ -175,6 +177,7 @@ fn batch_deposit(
       head_id,
       batcher,
       operator,
+      until,
       Tally(0, 0, 0),
     )
   let fund_datum: Data = Fees { batcher, operator }
@@ -198,8 +201,13 @@ fn batch_deposit(
 }
 
 /// Every order spent here, in the order of the inputs, is one commit of the
-/// deposit: same reference, same recipient, everything except the agreed fee.
-/// Every fee pot spent here belongs to the same batcher and operator.
+/// deposit: same recipient, everything except the agreed fee. Every fee pot
+/// spent here belongs to the same batcher and operator.
+///
+/// The batcher chooses under which name each commit appears in the head, and
+/// must not use the order's own reference: it is public early enough for
+/// anybody to take the name in the head first, and the head then never takes
+/// the batch.
 fn tally_deposits(
   inputs: List<Input>,
   commits: List<Commit>,
@@ -207,6 +215,7 @@ fn tally_deposits(
   head: PolicyId,
   batcher: VerificationKeyHash,
   operator: VerificationKeyHash,
+  until: Int,
   tally: Tally,
 ) -> Tally {
   when inputs is {
@@ -214,7 +223,7 @@ fn tally_deposits(
       expect [] = commits
       tally
     }
-    [Input { output_reference, output }, ..rest] ->
+    [Input { output, .. }, ..rest] ->
       if output.address.payment_credential == script {
         expect InlineDatum(raw) = output.datum
         expect order: Order = raw
@@ -225,9 +234,14 @@ fn tally_deposits(
             batcher: its_batcher,
             operator: its_operator,
             fee,
+            refund_after,
             ..
           } -> {
+            // Until then only the batcher can use the order, afterwards only
+            // its owner.
+            expect until <= refund_after
             expect [Commit { input, pre_serialized_output }, ..others] = commits
+            expect sorts_before(input, others)
             let value = assets.lovelace_of(output.value)
             let amount = value - fee
             let paid =
@@ -243,7 +257,6 @@ fn tally_deposits(
             expect head_id == head
             expect its_batcher == batcher
             expect its_operator == operator
-            expect input == output_reference
             expect pre_serialized_output == builtin.serialise_data(paid)
             expect output.value == assets.from_lovelace(value)
             tally_deposits(
@@ -253,6 +266,7 @@ fn tally_deposits(
               head,
               batcher,
               operator,
+              until,
               Tally(tally.total + amount, tally.fees + fee, tally.pot),
             )
           }
@@ -266,6 +280,7 @@ fn tally_deposits(
               head,
               batcher,
               operator,
+              until,
               Tally(
                 tally.total,
                 tally.fees,
@@ -278,8 +293,33 @@ fn tally_deposits(
       } else {
         // Another script could be satisfied by the same outputs.
         expect VerificationKey(_) = output.address.payment_credential
-        tally_deposits(rest, commits, script, head, batcher, operator, tally)
+        tally_deposits(
+          rest,
+          commits,
+          script,
+          head,
+          batcher,
+          operator,
+          until,
+          tally,
+        )
       }
+  }
+}
+
+/// Transaction ids must strictly increase from one commit to the next, compared
+/// as bytes. Hydra's recovery sorts the commits by name: in this order it costs
+/// little and the outputs are those of the datum, in the worst order a large
+/// deposit would cost more than one transaction may, and could never be
+/// recovered.
+fn sorts_before(name: OutputReference, later: List<Commit>) -> Bool {
+  when later is {
+    [next, ..] ->
+      builtin.less_than_bytearray(
+        name.transaction_id,
+        next.input.transaction_id,
+      )
+    [] -> True
   }
 }
 
@@ -463,8 +503,16 @@ fn pay(q: Int) -> Output {
   Output(wallet(), assets.from_lovelace(q), NoDatum, None)
 }
 
+/// A name in the head. Its transaction id sorts as `i` does.
+fn name(i: Int) -> OutputReference {
+  OutputReference {
+    transaction_id: builtin.integer_to_bytearray(True, 32, i),
+    output_index: 0,
+  }
+}
+
 fn commit(i: Int, q: Int) -> Commit {
-  Commit(ref(i), builtin.serialise_data(pay(q)))
+  Commit(name(i), builtin.serialise_data(pay(q)))
 }
 
 fn hydra_output(n: Int, commits: List<Commit>, deadline: Int) -> Output {
@@ -661,10 +709,29 @@ test deposit_rejects_an_extra_commit() fail {
   )
 }
 
-test deposit_rejects_another_reference() fail {
+fn named(id: ByteArray, index: Int) -> Commit {
+  Commit(OutputReference(id, index), builtin.serialise_data(pay(paid_out)))
+}
+
+/// Names are the batcher's to choose: any length, any index, as long as the
+/// ids increase.
+test deposit_accepts_names_of_the_batchers_choosing() {
   lead_deposit(
     with_commits(
-      [commit(7, paid_out), commit(1, paid_out), commit(2, paid_out)],
+      [named(#"", -1), named(#"00", 0), named(#"0000", 99999999999999999999)],
+    ),
+  )
+}
+
+test deposit_rejects_equal_ids() fail {
+  let id = name(0).transaction_id
+  lead_deposit(with_commits([named(id, 0), named(id, 1), commit(2, paid_out)]))
+}
+
+test deposit_rejects_a_pair_of_ids_out_of_order() fail {
+  lead_deposit(
+    with_commits(
+      [commit(0, paid_out), commit(2, paid_out), commit(1, paid_out)],
     ),
   )
 }
@@ -680,7 +747,7 @@ test deposit_rejects_another_recipient() fail {
   lead_deposit(
     with_commits(
       [
-        Commit(ref(0), builtin.serialise_data(thief)),
+        Commit(name(0), builtin.serialise_data(thief)),
         commit(1, paid_out),
         commit(2, paid_out),
       ],
@@ -701,31 +768,21 @@ test deposit_rejects_a_negative_fee() fail {
   lead_deposit(first_order(order, paid_out - 1, commit(0, paid_out)))
 }
 
-test deposit_accepts_a_payout_of_exactly_the_minimum() {
-  let tx = first_order(dep(), fee + min_payout, commit(0, min_payout))
-  lead_deposit(
-    with_hydra(
-      tx,
-      fn(o) {
-        Output { ..o, value: assets.from_lovelace(2 * paid_out + min_payout) }
-      },
-    ),
+/// A batch of 3 whose first order pays out `amount`.
+fn paying_first(amount: Int) -> Transaction {
+  let tx = first_order(dep(), fee + amount, commit(0, amount))
+  with_hydra(
+    tx,
+    fn(o) { Output { ..o, value: assets.from_lovelace(2 * paid_out + amount) } },
   )
 }
 
-test deposit_rejects_a_payout_below_the_minimum() fail {
-  let tx = first_order(dep(), fee + min_payout - 1, commit(0, min_payout - 1))
-  lead_deposit(
-    with_hydra(
-      tx,
-      fn(o) {
-        Output {
-          ..o,
-          value: assets.from_lovelace(2 * paid_out + min_payout - 1),
-        }
-      },
-    ),
-  )
+test deposit_accepts_a_payout_of_two_ada() {
+  lead_deposit(paying_first(2_000_000))
+}
+
+test deposit_rejects_a_payout_below_two_ada() fail {
+  lead_deposit(paying_first(1_999_999))
 }
 
 test deposit_rejects_an_order_with_tokens() fail {
@@ -853,10 +910,42 @@ test deposit_rejects_a_short_lock() fail {
 }
 
 /// The upper bound may be far away, so it must not extend the lock.
+/// The three orders of the fixture, refundable only after `time`.
+fn refundable_after(tx: Transaction, time: Int) -> Transaction {
+  let order =
+    Deposit {
+      owner: usr,
+      recipient: wallet(),
+      head_id: hid,
+      batcher: bat,
+      operator: opr,
+      fee,
+      refund_after: time,
+    }
+  list.foldl(
+    [0, 1, 2],
+    tx,
+    fn(i, changed) { with_input(changed, i, at_script(i, order, paid_in)) },
+  )
+}
+
 test deposit_lock_counts_from_the_lower_bound() fail {
   let far =
     Transaction { ..dtx(3), validity_range: interval.between(100, 90_000) }
-  lead_deposit(with_deadline(far, 90_000 + min_lock))
+  lead_deposit(with_deadline(refundable_after(far, 90_000), 90_000 + min_lock))
+}
+
+/// The fixture orders are refundable after 1000.
+test deposit_accepts_a_batch_that_ends_as_the_refund_opens() {
+  lead_deposit(
+    Transaction { ..dtx(3), validity_range: interval.between(100, 1_000) },
+  )
+}
+
+test deposit_rejects_a_batch_that_may_run_after_refund_after() fail {
+  lead_deposit(
+    Transaction { ..dtx(3), validity_range: interval.between(100, 1_001) },
+  )
 }
 
 test deposit_needs_a_lower_bound() fail {
@@ -932,7 +1021,7 @@ fn batched_for(recipient: Address) -> Bool {
     with_commits_on(
       tx,
       [
-        Commit(ref(0), builtin.serialise_data(paid)),
+        Commit(name(0), builtin.serialise_data(paid)),
         commit(1, paid_out),
         commit(2, paid_out),
       ],
@@ -1036,7 +1125,157 @@ test deposit_rejects_an_order_with_a_datum_hash() fail {
   run(fund(), BatchDeposit, 3, with_input(tx, 0, hashed))
 }
 
+// ---- the Hydra datum, field by field --------------------------------------
+// hydra-node and its validator would not read a datum with anything added, so
+// the whole deposit would be stuck.
+
+fn hydra_raw(datum: Data) -> Transaction {
+  with_hydra(dtx(3), fn(o) { Output { ..o, datum: InlineDatum(datum) } })
+}
+
+fn grown(d: Data) -> Data {
+  let parts = builtin.un_constr_data(d)
+  builtin.constr_data(parts.1st, list.concat(parts.2nd, [builtin.i_data(0)]))
+}
+
+fn commits3() -> List<Commit> {
+  [commit(0, paid_out), commit(1, paid_out), commit(2, paid_out)]
+}
+
+fn deposit_data(commits: Data) -> Data {
+  builtin.constr_data(0, [builtin.b_data(hid), builtin.i_data(9_000), commits])
+}
+
+/// The first commit passed through `change`.
+fn with_first_commit(change: fn(Data) -> Data) -> Transaction {
+  let commits: Data = commits3()
+  expect [first, ..rest] = builtin.un_list_data(commits)
+  hydra_raw(deposit_data(builtin.list_data([change(first), ..rest])))
+}
+
+test deposit_accepts_a_hydra_datum_built_by_hand() {
+  lead_deposit(with_first_commit(fn(c) { c }))
+}
+
+test deposit_rejects_an_extra_field_in_the_hydra_datum() fail {
+  let commits: Data = commits3()
+  lead_deposit(hydra_raw(grown(deposit_data(commits))))
+}
+
+test deposit_rejects_another_constructor_for_the_hydra_datum() fail {
+  let commits: Data = commits3()
+  lead_deposit(
+    hydra_raw(
+      builtin.constr_data(
+        1,
+        [builtin.b_data(hid), builtin.i_data(9_000), commits],
+      ),
+    ),
+  )
+}
+
+test deposit_rejects_an_extra_field_in_a_commit() fail {
+  lead_deposit(with_first_commit(grown))
+}
+
+test deposit_rejects_another_constructor_for_a_commit() fail {
+  lead_deposit(
+    with_first_commit(
+      fn(c) { builtin.constr_data(1, builtin.un_constr_data(c).2nd) },
+    ),
+  )
+}
+
+test deposit_rejects_an_extra_field_in_the_name_of_a_commit() fail {
+  lead_deposit(
+    with_first_commit(
+      fn(c) {
+        let parts = builtin.un_constr_data(c)
+        expect [reference, bytes] = parts.2nd
+        builtin.constr_data(parts.1st, [grown(reference), bytes])
+      },
+    ),
+  )
+}
+
+// ---- left to the service --------------------------------------------------
+// The contract lets these through. They are here so that a change in any of
+// them is noticed.
+
+fn change_output(
+  tx: Transaction,
+  at: Int,
+  f: fn(Output) -> Output,
+) -> Transaction {
+  expect Some(input) = list.at(tx.inputs, at)
+  with_input(tx, at, Input { ..input, output: f(input.output) })
+}
+
+test an_order_with_a_reference_script_is_batched() {
+  lead_deposit(
+    change_output(
+      dtx(3),
+      1,
+      fn(o) { Output { ..o, reference_script: Some(other) } },
+    ),
+  )
+}
+
+test a_withdrawal_of_one_lovelace_is_paid() {
+  let tx = wtx(1)
+  lead_withdraw(
+    Transaction { ..tx, inputs: [at_script(0, wd(), 1)], outputs: [pay(1)] },
+  )
+}
+
+test a_withdrawal_batch_needs_no_validity_bound() {
+  lead_withdraw(Transaction { ..wtx(3), validity_range: interval.everything })
+}
+
+test a_batch_may_mint_beside() {
+  lead_deposit(
+    Transaction { ..dtx(3), mint: assets.from_asset(hid, "HydraHeadV2", 1) },
+  )
+}
+
+test tokens_in_a_fee_pot_leave_with_the_batcher() {
+  lead_deposit(
+    change_output(
+      dtx(3),
+      3,
+      fn(o) { Output { ..o, value: assets.add(o.value, hid, "junk", 1) } },
+    ),
+  )
+}
+
+test a_second_hydra_output_is_not_counted() {
+  let tx = dtx(3)
+  lead_deposit(
+    Transaction {
+      ..tx,
+      outputs: list.concat(tx.outputs, [hydra_output(3, commits3(), 9_000)]),
+    },
+  )
+}
+
 // ---- mixing ---------------------------------------------------------------
+
+/// Signing a refund does not take an order out of a batch it is spent in.
+test deposit_counts_an_order_refunded_beside_it() fail {
+  let tx = dtx(3)
+  lead_deposit(
+    with_hydra(
+      Transaction { ..tx, extra_signatories: [bat, usr] },
+      fn(_) {
+        hydra_output(2, [commit(1, paid_out), commit(2, paid_out)], 9_000)
+      },
+    ),
+  )
+}
+
+test join_rejects_a_negative_index() fail {
+  run(dep(), Join { leader: -1 }, 1, dtx(3))
+}
 
 /// A reference input is not spent, so it cannot stand behind a commit.
 test deposit_rejects_a_commit_for_a_reference_input() fail {
@@ -1284,11 +1523,11 @@ test collect_is_not_for_withdrawals() fail {
 // them on the whole transaction.
 
 test largest_deposit_batch() {
-  let tx = dtx(54)
-  lead_deposit(tx) && run(dep(), Join { leader: 0 }, 53, tx) && run(
+  let tx = dtx(53)
+  lead_deposit(tx) && run(dep(), Join { leader: 0 }, 52, tx) && run(
     fund(),
     Join { leader: 0 },
-    54,
+    53,
     tx,
   )
 }

@@ -11,8 +11,17 @@ const head = (major, n) => {
   return out;
 };
 
+/** Integers beyond 64 bits are sent as bignums. */
+function writeInt(value, out) {
+  const [major, magnitude] = value >= 0n ? [0, value] : [1, -value - 1n];
+  if (magnitude < 1n << 64n) return out.push(...head(major, magnitude));
+  const hex = magnitude.toString(16);
+  out.push(0xc2 + major);
+  write(Buffer.from(hex.length % 2 ? `0${hex}` : hex, 'hex'), out);
+}
+
 function write(value, out) {
-  if (typeof value === 'bigint') out.push(...(value >= 0n ? head(0, value) : head(1, -value - 1n)));
+  if (typeof value === 'bigint') writeInt(value, out);
   else if (value instanceof Uint8Array) {
     if (value.length <= 64) out.push(...head(2, value.length), ...value);
     else {
