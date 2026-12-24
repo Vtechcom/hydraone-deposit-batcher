@@ -12,7 +12,7 @@ const game = (revision: number, changes: object = {}) => ({
 });
 const listed = (slug: string, revision: number, changes: object = {}) => ({ slug, ...game(revision, changes) });
 
-// The vectors published for the control-plane's client.
+// The vectors the HydraOne portal signs with.
 const VECTOR_TIME = 1798761600;
 const PUT_VECTOR = {
   path: '/v1/admin/games/demo-game',

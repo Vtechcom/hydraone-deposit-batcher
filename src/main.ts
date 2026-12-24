@@ -2,7 +2,7 @@
 
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { loadConfig, redactor, type Config } from './config.ts';
+import { ConfigError, loadConfig, redactor, type Config } from './config.ts';
 import { createGameGate, openGameRegistry } from './games/registry.ts';
 import { createDevelopmentStubCore } from './http/development-stub-core.ts';
 import { createApiServer } from './http/server.ts';
@@ -25,7 +25,8 @@ let redact = (text: string) => text;
 const describe = (error: unknown) => redact(error instanceof Error ? (error.stack ?? error.message) : String(error));
 
 function fail(error: unknown): never {
-  console.error(describe(error));
+  // A configuration error says all there is to say in its message.
+  console.error(error instanceof ConfigError ? error.message : describe(error));
   process.exit(1);
 }
 

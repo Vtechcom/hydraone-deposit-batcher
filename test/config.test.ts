@@ -37,6 +37,7 @@ describe('configuration', () => {
   it('stands alone with the variables of the service, and takes HydraOne’s as two whole groups', () => {
     const alone = loadConfig({ ...VALID, CONTROL_PLANE_KEY_ID: '', HYDRAONE_WEBHOOK_URL: '' });
     expect(alone).toMatchObject({ controlPlane: null, webhook: null, port: 3000, depositFeeLovelace: 1_500_000n });
+    expect(loadConfig({ ...VALID, TRUSTED_PROXY_HEADER: 'none' }).trustedProxyHeader).toBeNull();
     const connected = loadConfig({ ...VALID, ...HYDRAONE });
     expect(connected.controlPlane).toEqual({ keyId: 'control-plane', secret: 'control-plane-secret' });
     expect(connected.webhook?.url).toBe(HYDRAONE.HYDRAONE_WEBHOOK_URL);
@@ -51,6 +52,16 @@ describe('configuration', () => {
   it('names every missing variable', () => {
     const message = problemOf({});
     for (const name of Object.keys(VALID)) expect(message).toContain(name);
+  });
+
+  it('takes the forms of a signing key the core can load', () => {
+    const forms = [
+      'ab'.repeat(32),
+      `5880${'ab'.repeat(128)}`,
+      `ed25519_sk1${'q'.repeat(50)}`,
+      JSON.stringify({ type: 'PaymentSigningKeyShelley_ed25519', cborHex: `5820${'ab'.repeat(32)}` }),
+    ];
+    for (const key of forms) expect(problemOf({ ...VALID, BATCHER_SIGNING_KEY: key })).toBe('');
   });
 
   it('names a wrong variable and never its value', () => {
@@ -97,5 +108,9 @@ describe('configuration', () => {
     ];
     const text = redact(`failed: ${secrets.join(' ')} ${VALID.HYDRA_NODE_TOKEN}`);
     for (const secret of secrets) expect(text).not.toContain(secret);
+
+    const keyFile = JSON.stringify({ cborHex: VALID.BATCHER_SIGNING_KEY });
+    const fromFile = redactor(loadConfig({ ...VALID, BATCHER_SIGNING_KEY: keyFile }));
+    expect(fromFile(`bad key ${'ab'.repeat(32)}`)).toBe('bad key [redacted]');
   });
 });

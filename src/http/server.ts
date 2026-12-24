@@ -14,7 +14,7 @@ import { sendJson } from './respond.ts';
 export interface ServerOptions {
   core: BatcherCore;
   config: Pick<Config, 'controlPlane' | 'trustedProxyHeader' | 'rateLimit'>;
-  /** The games registry; used only with the control-plane configured. */
+  /** The games registry; used only with the portal's key configured. */
   registry: GameRegistry | null;
   logError: (error: unknown) => void;
   now?: () => number;

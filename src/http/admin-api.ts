@@ -1,4 +1,4 @@
-// The API the control-plane of HydraOne calls (spec §9.3). Every request carries an HMAC over the
+// The API the HydraOne portal calls (spec §9.3). Every request carries an HMAC over the
 // timestamp, the method, the path of the request line and the exact bytes of the body.
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -16,7 +16,7 @@ const MAX_ORIGINS = 100;
 
 export interface AdminApi {
   core: BatcherCore;
-  /** Null without the control-plane's key: the whole group then answers 404. */
+  /** Null without the portal's key: the whole group then answers 404. */
   admin: { keyId: string; secret: string; registry: GameRegistry } | null;
   now: () => number;
   logError: (error: unknown) => void;

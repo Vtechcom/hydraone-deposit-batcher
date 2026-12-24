@@ -30,7 +30,7 @@ export interface Service {
   clock: { time: number };
   send(path: string, options?: Send): Promise<Answer>;
   post(path: string, body: unknown, headers?: Record<string, string>): Promise<Answer>;
-  /** A request of the control-plane, signed. */
+  /** A request of the HydraOne portal, signed. */
   admin(method: string, path: string, body?: unknown, options?: AdminOptions): Promise<Answer>;
   adminHeaders(method: string, path: string, body: string, timestamp?: number): Record<string, string>;
 }

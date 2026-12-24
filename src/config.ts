@@ -30,6 +30,20 @@ export class ConfigError extends Error {
 
 export type ReadSecretFile = (path: string) => string;
 
+/** The key itself, also when it came as the JSON key file of cardano-cli. */
+function keyText(text: string): string {
+  const value = text.trim();
+  if (!value.startsWith('{')) return value;
+  try {
+    return String((JSON.parse(value) as { cborHex?: unknown }).cborHex);
+  } catch {
+    return value;
+  }
+}
+
+/** The forms the core can load: bech32, or hex with or without the CBOR prefix of cardano-cli. */
+const SIGNING_KEY = /^(?:(?:5820)?[0-9a-fA-F]{64}|5880[0-9a-fA-F]{256}|ed25519e?_sk1[02-9ac-hj-np-z]+)$/;
+
 export function loadConfig(
   env: Record<string, string | undefined>,
   readSecretFile: ReadSecretFile = (path) => readFileSync(path, 'utf8'),
@@ -104,12 +118,10 @@ export function loadConfig(
     url: url('L1_API_URL', required('L1_API_URL'), ['http:', 'https:']),
     apiKey: requiredSecret('L1_API_KEY'),
   };
-  const batcherSigningKey = matching(
-    'BATCHER_SIGNING_KEY',
-    requiredSecret('BATCHER_SIGNING_KEY'),
-    /^(5820)?[0-9a-fA-F]{64}$|^ed25519e?_sk1[02-9ac-hj-np-z]+$/,
-    'an ed25519 signing key: cardano-cli cborHex, 64 hex characters or bech32 ed25519_sk',
-  );
+  const batcherSigningKey = requiredSecret('BATCHER_SIGNING_KEY');
+  if (batcherSigningKey && !SIGNING_KEY.test(keyText(batcherSigningKey))) {
+    problems.push('BATCHER_SIGNING_KEY must be a signing key: bech32, a cardano-cli key file, or hex');
+  }
   const operatorKeyHash = matching(
     'OPERATOR_KEY_HASH',
     required('OPERATOR_KEY_HASH'),
@@ -152,7 +164,9 @@ export function loadConfig(
     return { url: target, keyId: keyId('HYDRAONE_WEBHOOK_KEY_ID'), secret: sharedSecret('HYDRAONE_WEBHOOK_SECRET') };
   });
 
-  const proxyHeader = optional('TRUSTED_PROXY_HEADER')?.toLowerCase() ?? null;
+  // `none`, and not an empty value, to trust nothing: compose fills an empty one with its default.
+  const header = optional('TRUSTED_PROXY_HEADER')?.toLowerCase();
+  const proxyHeader = header === undefined || header === 'none' ? null : header;
   if (proxyHeader !== null && !/^[a-z0-9-]{1,64}$/.test(proxyHeader)) {
     problems.push('TRUSTED_PROXY_HEADER must be a header name');
   }
@@ -188,6 +202,8 @@ export function redactor(config: Config): (text: string) => string {
     config.l1.apiKey,
     config.l1.url,
     config.batcherSigningKey,
+    keyText(config.batcherSigningKey),
+    keyText(config.batcherSigningKey).replace(/^58(20|80)/, ''),
     config.controlPlane?.secret,
     config.webhook?.secret,
     config.webhook?.url,
