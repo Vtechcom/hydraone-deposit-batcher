@@ -1,6 +1,7 @@
 // Which waiting orders go into the next batch (spec §6).
 
 import type { DepositOrder, WithdrawOrder } from '../ports.ts';
+import { ownsRecipient } from './address.ts';
 import { minAda, refOf, type Utxo } from './ledger.ts';
 import type { OrderUtxo } from './tx/batch.ts';
 
@@ -46,6 +47,7 @@ export const depositEligible = (o: OrderUtxo<DepositOrder>, rules: DepositRules)
   o.utxo.refScriptHash === undefined &&
   !rules.excluded.has(refOf(o.utxo)) &&
   o.order.batcher === rules.batcher &&
+  ownsRecipient(o.order) &&
   o.order.operator === rules.operator &&
   o.order.headId === rules.headId &&
   o.order.fee >= rules.fee &&
@@ -83,6 +85,7 @@ export const withdrawalEligible = (o: OrderUtxo<WithdrawOrder>, rules: Withdrawa
   o.utxo.refScriptHash === undefined &&
   !rules.excluded.has(refOf(o.utxo)) &&
   o.order.batcher === rules.batcher &&
+  ownsRecipient(o.order) &&
   // A payout below the ledger's minimum would make the whole batch invalid on L1.
   o.utxo.lovelace >= minAda({ address: o.order.recipient }, rules.coinsPerUtxoByte);
 

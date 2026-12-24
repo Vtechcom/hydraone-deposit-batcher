@@ -13,6 +13,7 @@ import {
   brokenOrders,
   buildWhatFits,
   close,
+  EXPIRY_MARGIN_SLOTS,
   feeWallet,
   holdsLease,
   inFlight,
@@ -26,9 +27,8 @@ import {
 
 /** A finalization missed, as after a restart: the orders have been gone this long. */
 const DECOMMIT_GRACE_MS = 5 * 60 * 1000;
-/** A request the node took and never acted on is made again. */
-const DECOMMIT_RETRY_MS = 10 * 60 * 1000;
-const L1_VALID_SLOTS = 180;
+/** The upper bound of a withdrawal batch, on L1 and in the head. */
+const WITHDRAW_VALID_SLOTS = 60;
 
 const withdrawOrders = (utxos: Utxo[]): OrderUtxo<WithdrawOrder>[] =>
   utxos.flatMap((utxo) => {
@@ -71,21 +71,21 @@ function released(engine: Engine, job: Job, present: ReadonlySet<string>): void 
   engine.events.refused.delete(job.txId);
 }
 
-async function decommit(engine: Engine, job: Job): Promise<string | null> {
-  if (!holdsLease(engine)) return null;
+/** Sends a stored decommit; whether the node took or refused it is kept with it. */
+async function decommit(engine: Engine, job: Job): Promise<void> {
+  if (!holdsLease(engine)) return;
   // Stored as sent before the request: a restart then knows the node may have it.
   job.sentAt = engine.now();
-  job.data.blocked = false;
   engine.store.saveJob(job);
   const answer = await engine.head.decommit(job.cbor);
   engine.log('info', 'decommit', { txId: job.txId, ok: answer.ok ? 1 : 0 });
-  if (answer.ok || /AlreadyInFlight/.test(answer.reason)) {
-    job.data.accepted = true;
-    engine.store.saveJob(job);
-    return null;
-  }
-  return answer.reason;
+  if (answer.ok || /AlreadyInFlight/.test(answer.reason)) job.data.accepted = true;
+  else job.data.refused = true;
+  engine.store.saveJob(job);
 }
+
+/** Past its upper bound, with a margin: the head can no longer apply it, nor anybody replay it. */
+const lapsed = (world: World, job: Job): boolean => world.tipSlot > job.validTo! + EXPIRY_MARGIN_SLOTS;
 
 async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Promise<void> {
   if (world.head.status === 'Unreachable') return;
@@ -96,42 +96,38 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
   }
   if (!world.snapshot) return;
   const present = new Set(world.snapshot.map(refOf));
+  const total = job.data.orders?.length ?? 0;
   const left = (job.data.orders ?? []).filter((o) => present.has(o.ref)).length;
   const finalized = job.sentAt !== null && engine.events.decommitFinalizedAt > job.sentAt;
   const refusal = engine.events.refused.get(job.txId);
   engine.events.refused.delete(job.txId);
-
-  if (refusal !== undefined && /DepositInFlight/.test(refusal)) {
-    job.data.blocked = true;
-    job.data.accepted = false;
+  if (refusal !== undefined && !/AlreadyInFlight/.test(refusal)) {
+    job.data.refused = true;
     engine.store.saveJob(job);
-  } else if (refusal !== undefined && !/AlreadyInFlight/.test(refusal) && left === (job.data.orders?.length ?? 0)) {
-    // Refused with every order still there: it will never apply. With the orders gone,
-    // the refusal is of a copy of a request that was taken.
-    return released(engine, job, present);
   }
+  const refused = job.data.refused === true && job.data.accepted !== true;
 
   if (left === 0) {
+    if (finalized) return paidOut(engine, job);
+    // Refused, and the orders gone all the same: somebody sent the signed transaction as an
+    // ordinary one in the head, which pays the players there.
+    if (refused) {
+      if (lapsed(world, job)) released(engine, job, present);
+      return;
+    }
     // Gone from the snapshot: paid out once the node says the money is on L1.
-    if (finalized || engine.now() - (job.sentAt ?? job.createdAt) > DECOMMIT_GRACE_MS) paidOut(engine, job);
+    if (engine.now() - (job.sentAt ?? job.createdAt) > DECOMMIT_GRACE_MS) paidOut(engine, job);
     return;
   }
   // An order was taken back by its owner: this transaction can no longer apply.
-  if (left < (job.data.orders?.length ?? 0)) return released(engine, job, present);
+  if (left < total) return released(engine, job, present);
+  // A refused one is out in the open until it lapses; only then are the orders free.
+  if (lapsed(world, job)) return released(engine, job, present);
 
-  const since = engine.now() - (job.sentAt ?? 0);
-  const again = job.data.blocked
-    ? !headBusy(engine) && since >= 5000
-    : job.data.accepted
-      ? since >= DECOMMIT_RETRY_MS
-      : since >= RESEND_MS;
-  if (!again || headBusy(engine)) return;
-  const reason = await decommit(engine, job);
-  if (reason === null) return;
-  if (/DepositInFlight/.test(reason)) {
-    job.data.blocked = true;
-    engine.store.saveJob(job);
-  } else released(engine, job, present);
+  const unanswered = !job.data.accepted && !job.data.refused;
+  if (unanswered && engine.now() - (job.sentAt ?? 0) >= RESEND_MS && !headBusy(engine, world.pendingDeposits ?? [])) {
+    await decommit(engine, job);
+  }
 }
 
 export async function followWithdrawals(engine: Engine, world: World): Promise<void> {
@@ -153,7 +149,8 @@ const rules = (engine: Engine, world: World, excluded: Set<string>): WithdrawalR
 export async function startHeadWithdrawal(engine: Engine, world: World): Promise<void> {
   const { head, snapshot } = world;
   if (head.status !== 'Open' || !head.synced || !snapshot) return;
-  if (engine.store.openJobs('withdraw-head').length || headBusy(engine)) return;
+  if (!world.pendingDeposits || !world.headParams) return;
+  if (engine.store.openJobs('withdraw-head').length || headBusy(engine, world.pendingDeposits)) return;
   const waiting = withdrawOrders(snapshot.filter((u) => u.address === engine.script.address));
   const budget = available(engine, 'decommit');
   warn(
@@ -176,7 +173,7 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   if (!chosen.length) return;
 
   // Outputs of a deposit not yet final are listed and cannot be spent.
-  const unripe = new Set(engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.ref)));
+  const unripe = new Set(engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.head)));
   const collateral = snapshot
     .filter(
       (u) => u.address === engine.batcher.address && !u.hasAssets && u.datum === undefined && !unripe.has(refOf(u)),
@@ -188,9 +185,10 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   }
   warn(engine, 'head-collateral', null);
 
-  const params = await engine.head.params();
+  const params = world.headParams;
+  const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + WITHDRAW_VALID_SLOTS;
   const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
-    buildHeadWithdraw({ script: engine.script, params, batcher: engine.batcher.keyHash, orders, collateral }),
+    buildHeadWithdraw({ script: engine.script, params, batcher: engine.batcher.keyHash, orders, collateral, validTo }),
   );
   if (!built || !holdsLease(engine)) return;
   const orders = jobOrders(built.used);
@@ -204,16 +202,11 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
       txId: built.tx.txId,
       kind: 'withdraw-head',
       cbor: engine.batcher.sign(built.tx.cbor),
-      validTo: null,
+      validTo,
       data: { orders },
     });
   });
-  const reason = await decommit(engine, job);
-  if (reason === null) return;
-  if (/DepositInFlight/.test(reason)) {
-    job.data.blocked = true;
-    engine.store.saveJob(job);
-  } else released(engine, job, new Set(orders.map((o) => o.ref)));
+  await decommit(engine, job);
 }
 
 export async function startL1Withdrawal(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
@@ -224,7 +217,7 @@ export async function startL1Withdrawal(engine: Engine, world: World, referenceS
   if (!chosen.length) return;
   const wallet = feeWallet(engine, world);
   if (!wallet.funds.length) return;
-  const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + L1_VALID_SLOTS;
+  const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + WITHDRAW_VALID_SLOTS;
   const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildL1Withdraw({ referenceScript, params: world.params, wallet, orders, validTo }),
   );

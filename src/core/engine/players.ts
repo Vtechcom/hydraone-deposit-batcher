@@ -1,7 +1,7 @@
 // The players' own transactions, and the orders found at the script or in the head, whether
 // or not this service built them.
 
-import { enterpriseAddress, parseWalletAddress } from '../address.ts';
+import { enterpriseAddress, ownsRecipient } from '../address.ts';
 import { ChainUnavailable, SubmitRejected } from '../chain/api.ts';
 import { readOrder } from '../contract.ts';
 import { parseRef, refOf, type Utxo } from '../ledger.ts';
@@ -40,6 +40,8 @@ export function discover(engine: Engine, world: World): void {
   for (const utxo of world.script) {
     const order = readOrder(utxo.datum);
     if (utxo.hasAssets || !order || order.kind === 'fees' || order.batcher !== engine.batcher.keyHash) continue;
+    // Left alone: its owner can take it back, and nothing here counts it.
+    if (!ownsRecipient(order)) continue;
     const known = engine.store.transferByRef(refOf(utxo));
     if (order.kind === 'deposit') {
       if (known || order.operator !== engine.settings.operator || utxo.lovelace <= order.fee) continue;
@@ -66,7 +68,7 @@ export function discover(engine: Engine, world: World): void {
   for (const utxo of world.snapshot ?? []) {
     if (utxo.address !== engine.script.address || utxo.hasAssets) continue;
     const order = readOrder(utxo.datum);
-    if (order?.kind !== 'withdraw' || order.batcher !== engine.batcher.keyHash) continue;
+    if (order?.kind !== 'withdraw' || order.batcher !== engine.batcher.keyHash || !ownsRecipient(order)) continue;
     if (!engine.store.transferByRef(refOf(utxo))) add(utxo, 'withdrawal', order.recipient, order.owner, 0n);
   }
 }
@@ -161,4 +163,4 @@ export async function followPlayers(engine: Engine, world: World): Promise<void>
 
 /** The owner of an order gets it back at their wallet; an order made by hand, at their key. */
 export const refundAddress = (owner: string, recipient: string): string =>
-  parseWalletAddress(recipient).paymentKeyHash === owner ? recipient : enterpriseAddress(owner);
+  ownsRecipient({ owner, recipient }) ? recipient : enterpriseAddress(owner);

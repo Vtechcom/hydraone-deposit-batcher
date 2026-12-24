@@ -58,6 +58,13 @@ function readCredential(data: PlutusValue | undefined): { script: boolean; hash:
   return null;
 }
 
+/**
+ * The service acts only on an order whose owner is the key that receives the money: the
+ * owner field alone proves nothing about who wrote the order.
+ */
+export const ownsRecipient = (order: { owner: string; recipient: string }): boolean =>
+  parseWalletAddress(order.recipient).paymentKeyHash === order.owner;
+
 export function enterpriseAddress(hash: string, script = false): string {
   const cred = script
     ? C.Credential.from_scripthash(C.ScriptHash.from_hex(hash))

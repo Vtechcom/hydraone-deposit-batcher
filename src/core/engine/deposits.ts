@@ -5,16 +5,18 @@ import type { DepositOrder } from '../../ports.ts';
 import { enterpriseAddress } from '../address.ts';
 import type { TxOnChain } from '../chain/api.ts';
 import { readHydraDeposit, readOrder, type Commit } from '../contract.ts';
-import { msToSlot, parseRef, refOf, slotToMs, type Utxo } from '../ledger.ts';
+import { msToSlot, parseRef, refOf, slotToMs, sortInputs, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE, selectDeposits, type DepositRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
-import { buildBatchDeposit, FEE_REFUND_LABEL, type OrderUtxo } from '../tx/batch.ts';
+import { buildBatchDeposit, drawNames, FEE_REFUND_LABEL, type OrderUtxo } from '../tx/batch.ts';
 import { buildFeeRefund, buildRecovery, type FeeRefund } from '../tx/recover.ts';
 import {
   brokenOrders,
   buildWhatFits,
   close,
   depositTiming,
+  depositWindow,
+  headMinAdaTooLow,
   EXPIRY_MARGIN_SLOTS,
   feeWallet,
   holdsLease,
@@ -40,9 +42,16 @@ const hydraAddress = (engine: Engine) => enterpriseAddress(engine.script.hydraDe
 /** A batch that no longer holds the next one back. */
 export const laneFree = (engine: Engine): boolean => engine.store.openJobs('deposit').every((j) => j.data.overdue);
 
-/** The head is taking a deposit now: a decommit would be refused. */
-export const headBusy = (engine: Engine): boolean =>
-  engine.store.openJobs('deposit').some((j) => j.data.activated && !j.data.overdue);
+/**
+ * The head is taking a deposit, anybody's: a decommit sent now would be refused, and the
+ * node would show it, signed, to its clients.
+ */
+export const headBusy = (engine: Engine, pending: readonly string[]): boolean =>
+  engine.store.openJobs('deposit').some((j) => j.data.activated && !j.data.overdue) ||
+  pending.some(
+    (id) =>
+      engine.events.activated.has(id) && !engine.events.expired.has(id) && !engine.events.finalized.has(id),
+  );
 
 const isRecovery = (tx: TxOnChain, commits: Commit[]): boolean =>
   commits.every(
@@ -83,10 +92,10 @@ function returned(engine: Engine, job: Job, refunded: readonly string[]): void {
  * is no longer listed was spent since, which only its owner can.
  */
 function arrived(engine: Engine, world: World, order: JobOrder): boolean {
-  const held = world.snapshot?.find((u) => refOf(u) === order.ref);
+  const held = world.snapshot?.find((u) => refOf(u) === order.head);
   if (!held) return true;
   const right = held.address === order.recipient && held.lovelace === BigInt(order.amount);
-  if (!right) warn(engine, 'deposit-mismatch', `the head holds something else at ${order.ref}`);
+  if (!right) warn(engine, 'deposit-mismatch', `the head holds something else than the deposit of ${order.ref}`);
   return right;
 }
 
@@ -252,7 +261,8 @@ export async function giveFeesBack(engine: Engine, world: World): Promise<void> 
   await send(engine, stored);
 }
 
-const jobOrder = (o: OrderUtxo<DepositOrder>): JobOrder => ({
+const jobOrder = (o: OrderUtxo<DepositOrder>, name: string): JobOrder => ({
+  head: name,
   ref: refOf(o.utxo),
   owner: o.order.owner,
   recipient: o.order.recipient,
@@ -265,8 +275,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
   if (head.status !== 'Open' || !head.synced || !head.headId || !laneFree(engine)) return;
   const timing = depositTiming(engine.script, head);
   warn(engine, 'deposit-timing', timing);
-  // Nothing is batched without knowing what other deposits claim.
-  if (timing || !world.snapshot || !world.claimed) return;
+  if (timing || !world.snapshot || headMinAdaTooLow(world)) return;
   const spendable = spendableLovelace(world) - reservedLovelace(engine, params);
   if (spendable < engine.settings.pauseBelow) return;
 
@@ -281,22 +290,10 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     excluded: new Set([...busy, ...brokenOrders(engine)]),
   };
   const atScript = world.script.map((utxo) => ({ utxo, order: readOrder(utxo.datum) }));
-  const deposits = atScript.filter((o): o is OrderUtxo<DepositOrder> => o.order?.kind === 'deposit');
-  // A deposit of a stranger can name the reference of a player's order. The node would
-  // then refuse the whole batch, so that order waits for its owner to take it back.
-  const listed = new Set(world.snapshot.map(refOf));
-  const claimed = deposits
-    .map((o) => refOf(o.utxo))
-    .filter((ref) => !busy.has(ref) && (listed.has(ref) || world.claimed!.has(ref)));
-  warn(
-    engine,
-    'claimed-orders',
-    claimed.length
-      ? `left out because another deposit names them; their owners can take them back: ${claimed.slice(0, 5).join(', ')}`
-      : null,
+  const orders = selectDeposits(
+    atScript.filter((o): o is OrderUtxo<DepositOrder> => o.order?.kind === 'deposit'),
+    rules,
   );
-  for (const ref of claimed) rules.excluded = new Set([...rules.excluded, ref]);
-  const orders = selectDeposits(deposits, rules);
   if (!orders.length) return;
   const pots = atScript
     .filter(
@@ -312,10 +309,16 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
 
   const validFrom = world.tipSlot - BATCH_LOWER_MARGIN_SLOTS;
   const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + BATCH_VALID_SLOTS;
-  // Long enough for the node to activate the deposit and take it, and what the contract asks.
-  const deadline =
-    slotToMs(validTo) + Math.max(engine.script.minLockMs, head.depositActivationMs! + 2 * head.depositPeriodMs!);
+  const deadline = slotToMs(validTo) + depositWindow(engine.script);
   const wallet = feeWallet(engine, world);
+  const taken = new Set(world.snapshot.map(refOf));
+  /** Names no output of the head has. */
+  const names = (count: number): string[] => {
+    for (;;) {
+      const drawn = drawNames(count);
+      if (!drawn.some((n) => taken.has(`${n}#0`))) return drawn;
+    }
+  };
   const built = buildWhatFits(engine, orders, (list: OrderUtxo<DepositOrder>[]) =>
     buildBatchDeposit({
       script: engine.script,
@@ -325,6 +328,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
       operator: engine.settings.operator,
       headId: head.headId!,
       orders: list,
+      names: names(list.length),
       pots,
       deadline,
       validFrom,
@@ -332,14 +336,40 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     }),
   );
   if (!built || !holdsLease(engine)) return;
+  // The names are stored with the signed batch before anybody else sees them.
   const job = engine.store.addJob({
     txId: built.tx.txId,
     kind: 'deposit',
     cbor: engine.batcher.sign(built.tx.cbor),
     validTo,
-    data: { orders: built.used.map(jobOrder), deadline },
+    data: { orders: built.tx.rows.map((r) => jobOrder(r, r.name)), deadline },
   });
   await send(engine, job);
+}
+
+/**
+ * The orders a batch of this service spent, with the names they got: the rows of the
+ * deposit's datum follow the order of the batch's inputs. Null if the two do not match.
+ */
+async function ordersOfBatch(
+  engine: Engine,
+  batch: TxOnChain,
+  commits: Commit[],
+): Promise<(JobOrder & { txId: string })[] | null> {
+  const orders: (JobOrder & { txId: string })[] = [];
+  for (const input of sortInputs(batch.inputs.filter((i) => i.address === engine.script.address))) {
+    const placed = await engine.chain.transaction(input.txHash);
+    const utxo = placed?.outputs[input.index];
+    const order = readOrder(utxo?.datum);
+    if (!utxo || !order) return null;
+    if (order.kind !== 'deposit') continue;
+    const commit = commits[orders.length];
+    if (!commit || commit.recipient.bech32 !== order.recipient || commit.lovelace !== utxo.lovelace - order.fee) {
+      return null;
+    }
+    orders.push({ ...jobOrder({ utxo, order }, refOf(commit)), txId: input.txHash });
+  }
+  return orders.length === commits.length ? orders : null;
 }
 
 /**
@@ -362,13 +392,10 @@ export async function rebuild(engine: Engine): Promise<void> {
     if (output.consumedBy && (!consumer || !isRecovery(consumer, deposit.commits))) continue;
     const refunded = consumer ? await markedRefunds(engine, output.consumedBy!, consumer) : [];
 
-    const orders: (JobOrder & { txId: string })[] = [];
-    for (const commit of deposit.commits) {
-      const placed = await engine.chain.transaction(commit.txHash);
-      const utxo = placed?.outputs[commit.index];
-      const order = readOrder(utxo?.datum);
-      if (!utxo || order?.kind !== 'deposit' || order.batcher !== engine.batcher.keyHash) continue;
-      orders.push({ ...jobOrder({ utxo, order }), txId: commit.txHash });
+    const orders = await ordersOfBatch(engine, tx, deposit.commits);
+    if (!orders) {
+      engine.log('error', 'rebuild-unreadable', { txId });
+      continue;
     }
     if (!orders.length) continue;
     engine.store.atomic(() => {

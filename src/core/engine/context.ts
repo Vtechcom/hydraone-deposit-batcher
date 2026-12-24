@@ -57,8 +57,8 @@ export interface Engine {
   broken: Map<string, number>;
   /** Set while the process stops: nothing more is sent. */
   stopping: boolean;
-  /** What each pending deposit of others names, by its transaction id. */
-  claims: Map<string, string[]>;
+  /** The head's ledger parameters and when they were read. */
+  headParams: { at: number; value: ProtocolParams } | null;
   /** When an unconfirmed player transaction was last sent again. */
   resent: Map<string, number>;
   warnings: Map<string, OperatorWarning>;
@@ -74,9 +74,17 @@ export interface World {
   /** The confirmed snapshot; null while the head is not open. */
   snapshot: Utxo[] | null;
   pendingDeposits: string[] | null;
-  /** References the pending deposits of others name; null if one of them could not be read. */
-  claimed: Set<string> | null;
+  /** The head's ledger parameters; null while it is not open. */
+  headParams: ProtocolParams | null;
 }
+
+/**
+ * How long after the upper bound of a batch the head has to take it. Long, so that small
+ * deposits of strangers or a node that is down for a while do not push the batch past it.
+ */
+export const DEPOSIT_WINDOW_MS = 60 * 60 * 1000;
+
+export const depositWindow = (script: BatcherScript): number => Math.max(script.minLockMs, DEPOSIT_WINDOW_MS);
 
 /**
  * Why the node's settings cannot be served, or null. The head must be able to take a
@@ -90,11 +98,18 @@ export function depositTiming(script: BatcherScript, head: HeadState): string | 
     return `the node's deposit activation (${seconds(activation)}) and period (${seconds(period)}) must add up to less than min_lock (${seconds(script.minLockMs)})`;
   }
   // The bounds of a batch are about two minutes apart.
-  if (activation + 2 * period > script.maxLockMs - 180_000) {
-    return `the node's deposit period (${seconds(period)}) is too long for max_lock (${seconds(script.maxLockMs)})`;
+  if (depositWindow(script) > script.maxLockMs - 180_000) {
+    return `max_lock (${seconds(script.maxLockMs)}) is too short for the deadline this service sets`;
   }
   return null;
 }
+
+/**
+ * The head's ledger may not allow an output below L1's minimum: what it holds could then
+ * not leave it, and would block the head's deposits and withdrawals.
+ */
+export const headMinAdaTooLow = (world: { params: ProtocolParams; headParams: ProtocolParams | null }): boolean =>
+  world.headParams !== null && world.headParams.coinsPerUtxoByte < world.params.coinsPerUtxoByte;
 
 export const RESEND_MS = 30_000;
 /** How far past its upper bound a transaction must be, unseen, before it is given up. */

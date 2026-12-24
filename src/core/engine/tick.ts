@@ -3,13 +3,14 @@
 
 import { ChainUnavailable } from '../chain/api.ts';
 import { HeadUnavailable } from '../head/api.ts';
-import { msToSlot, parseRef, type Utxo } from '../ledger.ts';
-import { readDepositClaims, readOrder } from '../contract.ts';
+import { msToSlot, parseRef, type ProtocolParams, type Utxo } from '../ledger.ts';
+import { readOrder } from '../contract.ts';
 import { buildReferenceScript } from '../tx/batch.ts';
 import {
   close,
   depositTiming,
   feeWallet,
+  headMinAdaTooLow,
   holdsLease,
   reservedLovelace,
   send,
@@ -31,6 +32,7 @@ export interface Seen {
   reserved: bigint;
   feeFund: bigint;
   referenceScript: Utxo | null;
+  pendingDeposits: string[];
 }
 
 async function readWorld(engine: Engine): Promise<World> {
@@ -55,25 +57,24 @@ async function readWorld(engine: Engine): Promise<World> {
       warn(engine, 'head-api', error.message);
     }
   }
-  const claimed = pendingDeposits && (await claims(engine, pendingDeposits));
-  return { params, tipSlot: tip.slot, head, script, wallet, snapshot, pendingDeposits, claimed };
+  const headParams = open ? await readHeadParams(engine) : null;
+  return { params, tipSlot: tip.slot, head, script, wallet, snapshot, pendingDeposits, headParams };
 }
 
-/** What the pending deposits of others name. Our own are known from their jobs. */
-async function claims(engine: Engine, pending: string[]): Promise<Set<string> | null> {
-  const all = new Set<string>();
-  for (const id of pending) {
-    if (engine.store.job(id)) continue;
-    let named = engine.claims.get(id);
-    if (!named) {
-      const tx = await engine.chain.transaction(id);
-      if (!tx) return null;
-      named = readDepositClaims(tx.outputs[0]?.datum);
-      engine.claims.set(id, named);
-    }
-    for (const ref of named) all.add(ref);
+/** The head's ledger parameters change rarely. */
+const HEAD_PARAMS_TTL_MS = 5 * 60 * 1000;
+
+async function readHeadParams(engine: Engine): Promise<ProtocolParams | null> {
+  if (engine.headParams && engine.now() - engine.headParams.at < HEAD_PARAMS_TTL_MS) return engine.headParams.value;
+  try {
+    const value = await engine.head.params();
+    engine.headParams = { at: engine.now(), value };
+    return value;
+  } catch (error) {
+    if (!(error instanceof HeadUnavailable)) throw error;
+    warn(engine, 'head-api', error.message);
+    return null;
   }
-  return all;
 }
 
 /**
@@ -120,6 +121,13 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
 }
 
 function survey(engine: Engine, world: World): void {
+  warn(
+    engine,
+    'head-min-ada',
+    headMinAdaTooLow(world)
+      ? "the head's utxoCostPerByte is below L1's: deposits are paused, as their outputs could not leave the head"
+      : null,
+  );
   if (world.head.status === 'Open') warn(engine, 'deposit-timing', depositTiming(engine.script, world.head));
   const { head, settings } = { head: world.head, settings: engine.settings };
   warn(
@@ -190,6 +198,7 @@ export async function tick(engine: Engine): Promise<Seen | null> {
       reserved: reservedLovelace(engine, world.params),
       feeFund: feeFund(engine, world),
       referenceScript: reference,
+      pendingDeposits: world.pendingDeposits ?? [],
     };
   } catch (error) {
     if (!(error instanceof ChainUnavailable) && !(error instanceof HeadUnavailable)) throw error;

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { withdrawDatum } from '../src/core/contract.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
-import { ada, script, signer, withdrawOrder, type Player } from './support.ts';
+import { ada, player, script, withdrawOrder, type Player } from './support.ts';
 import { World } from './world.ts';
 
 let world: World;
@@ -18,14 +18,14 @@ const start = async (over: Partial<World['settings']> = {}) => {
   await world.ready();
 };
 
-const datum = (who: Player, owner: string) => encodeDataHex(withdrawDatum(withdrawOrder(who, { owner })));
+const datum = (who: Player) => encodeDataHex(withdrawDatum(withdrawOrder(who)));
 
-/** Orders put into the head without the API, under keys anybody can make up. */
-const flood = (who: Player, orders: number, owners = orders, name = 'flood') => {
+/** Orders put into the head without the API, under keys anybody can make. */
+const flood = (orders: number, owners = orders, name = 'flood') => {
   const refs: string[] = [];
   for (let i = 0; i < orders; i++) {
     const u = world.head.give(script.address, ada(2));
-    u.datum = datum(who, signer(`${name} ${i % owners}`).keyHash);
+    u.datum = datum(player(`${name} ${i % owners}`));
     refs.push(`${u.txHash}#0`);
   }
   return refs;
@@ -45,7 +45,7 @@ const drain = async (passes: number) => {
 describe('the budget of decommits', () => {
   it('pays at once while there is budget, then gathers a flood into full batches', async () => {
     await start({ withdrawalBurst: 2 });
-    flood(world.join('a'), 70);
+    flood(70);
     await drain(6);
     expect(world.head.decommits).toHaveLength(2);
     expect(inHead()).toBe(30);
@@ -58,7 +58,7 @@ describe('the budget of decommits', () => {
 
   it('is not filled again by a restart', async () => {
     await start({ withdrawalBurst: 1 });
-    flood(world.join('a'), 30);
+    flood(30);
     await drain(2);
     expect(world.head.decommits).toHaveLength(1);
     world.restart();
@@ -71,16 +71,16 @@ describe('the budget of decommits', () => {
 
   it('puts owners with few orders first, and among equals the oldest order', async () => {
     await start({ withdrawalBurst: 1 });
-    const bystander = world.join('bystander');
-    flood(world.join('a'), 1, 1, 'first');
+    flood(1, 1, 'first');
     await drain(1);
     // Waiting since before the flood.
-    const [early] = flood(bystander, 1, 1, 'early');
+    const [early] = flood(1, 1, 'early');
     await world.run(1, 10);
-    flood(world.join('b'), 25);
-    flood(world.join('c'), 12, 4, 'heavy');
+    flood(25);
+    flood(12, 4, 'heavy');
+    await world.run(1, 10);
     // One order, but the newest.
-    const [late] = flood(bystander, 1, 1, 'late');
+    const [late] = flood(1, 1, 'late');
     await world.run(1, 10);
     world.chain.mine(300);
     await world.service.pass();
@@ -88,17 +88,19 @@ describe('the budget of decommits', () => {
     expect(batch).toContain(early);
     // 27 owners have one order each, and 20 of the older ones go before the newest.
     expect(batch).not.toContain(late);
-    const heavy = new Set([0, 1, 2, 3].map((i) => signer(`heavy ${i}`).keyHash));
+    const heavy = new Set([0, 1, 2, 3].map((i) => player(`heavy ${i}`).keyHash));
     expect(world.jobs('withdraw-head')[0]!.data.orders!.filter((o) => heavy.has(o.owner))).toHaveLength(0);
   });
 
   it('does not count a batch the node refused', async () => {
     await start({ withdrawalBurst: 1 });
-    flood(world.join('a'), 3);
+    flood(3);
     const decommit = world.head.decommit.bind(world.head);
     world.head.decommit = async () => ({ ok: false, reason: 'DecommitTxInvalid' });
     await world.run(1, 10);
     world.head.decommit = decommit;
+    // Past the upper bound of the refused batch, well within one refill period.
+    await world.run(1, 200);
     await drain(1);
     expect(world.head.decommits).toHaveLength(1);
   });
@@ -106,12 +108,11 @@ describe('the budget of decommits', () => {
   it('gathers orders that are on L1 into one batch per period', async () => {
     await start();
     world.head.close();
-    const who = world.join('a');
     const outputs = Array.from({ length: 25 }, (_, i) => ({
       address: script.address,
       lovelace: ada(2),
       hasAssets: false,
-      datum: datum(who, signer(`l1 ${i}`).keyHash),
+      datum: datum(player(`l1 ${i}`)),
     }));
     world.chain.force([], outputs);
     const left = () => world.chain.unspent(script.address).filter((u) => u.lovelace === ada(2)).length;

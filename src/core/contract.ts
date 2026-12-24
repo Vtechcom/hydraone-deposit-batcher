@@ -176,6 +176,10 @@ export const payoutBytes = (recipient: WalletAddress, lovelace: bigint): Uint8Ar
   );
 
 export interface Commit {
+  /**
+   * The name the output will have in the head: `txHash#index`. The batcher draws it at
+   * random, so that nobody can take it first; it names no transaction.
+   */
   txHash: string;
   index: number;
   recipient: WalletAddress;
@@ -197,24 +201,6 @@ export const hydraDepositDatum = (d: HydraDeposit): PlutusValue =>
       constr(0, constr(0, fromHex(c.txHash), BigInt(c.index)), payoutBytes(c.recipient, c.lovelace)),
     ),
   );
-
-/**
- * The references a deposit says its outputs will have in the head. Hydra does not check
- * them against anything, so whoever deposits can name any reference.
- */
-export function readDepositClaims(datumHex: string | undefined): string[] {
-  if (datumHex === undefined) return [];
-  try {
-    const list = asConstr(decodeData(datumHex), 0, 3)?.[2];
-    if (!Array.isArray(list)) return [];
-    return list.flatMap((item) => {
-      const ref = asConstr(asConstr(item, 0, 2)?.[0], 0, 2);
-      return ref?.[0] instanceof Uint8Array && typeof ref[1] === 'bigint' ? [`${toHex(ref[0])}#${ref[1]}`] : [];
-    });
-  } catch {
-    return [];
-  }
-}
 
 /**
  * Reads the datum of a deposit at the Hydra script. Null unless every commit is a plain

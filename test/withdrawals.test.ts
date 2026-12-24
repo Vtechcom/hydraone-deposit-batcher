@@ -1,11 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { hydraDepositDatum, withdrawDatum } from '../src/core/contract.ts';
-import { parseWalletAddress } from '../src/core/address.ts';
-import { refOf } from '../src/core/ledger.ts';
+import { withdrawDatum } from '../src/core/contract.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
-import { HYDRA } from './fake.ts';
-import { ada, batcher, HEAD_ID, script, signer, withdrawOrder, type Player } from './support.ts';
+import { ada, batcher, script, signer, withdrawOrder, type Player } from './support.ts';
 import { World } from './world.ts';
 
 let world: World;
@@ -185,47 +182,143 @@ describe('a head that closed', () => {
   });
 });
 
-describe('a stranger naming somebody\'s order', () => {
-  it('leaves that order out, and batches the rest', async () => {
+describe('the names of a batch', () => {
+  it('are fresh for every attempt, and are what the head is asked for', async () => {
     world = new World();
     await world.ready();
-    const players = [world.join(1), world.join(2)];
-    const stranger = world.join('stranger');
-    world.head.synced = false;
-    const ids: string[] = [];
-    await world.run(1);
-    world.head.synced = true;
-    for (const who of players) ids.push(await world.deposit(who));
-    world.head.synced = false;
-    world.chain.mine();
-    const victim = `${ids[0]}#0`;
-    // A deposit of the stranger's own that names the victim's order.
-    const commits = [
-      { txHash: ids[0]!, index: 0, recipient: parseWalletAddress(stranger.wallet), lovelace: ada(3) },
-    ];
-    const datum = encodeDataHex(hydraDepositDatum({ headId: HEAD_ID, deadline: world.chain.now + 3_600_000, commits }));
-    world.chain.force([], [{ address: HYDRA, lovelace: ada(3), hasAssets: false, datum }]);
-    world.chain.mine();
-    world.head.synced = true;
+    const [id] = await world.waiting([world.join(1)]);
+    world.chain.dropping = true;
+    await world.service.pass();
+    const first = world.jobs('deposit')[0]!.data.orders![0]!.head!;
+    world.chain.dropping = false;
+    await world.run(1, 200);
     await world.run(2);
-    const orders = world.jobs('deposit')[0]!.data.orders!;
-    expect(orders.map((o) => o.ref)).toEqual([`${ids[1]}#0`]);
-    expect((await world.service.operatorStatus()).warnings.map((w) => w.code)).toContain('claimed-orders');
-    expect(await world.status(ids[0]!)).toBe('waiting');
-    expect(world.chain.unspent(script.address).map(refOf)).toContain(victim);
+    const job = world.jobs('deposit')[0]!;
+    const second = job.data.orders![0]!.head!;
+    expect(second).not.toBe(first);
+    expect(second).not.toContain(id);
+    world.head.increment(job.txId);
+    await world.run(1);
+    expect(world.head.snapshot.get(second)).toMatchObject({ lovelace: ada(5) });
+    expect(await world.status(id!)).toBe('done');
   });
 
-  it('never reports done for something else under the reference in the head', async () => {
+  it('are read again from the chain after the database is lost', async () => {
+    world = new World();
+    await world.ready();
+    await world.waiting([world.join(1), world.join(2), world.join(3)]);
+    await world.run(1);
+    const before = world.jobs('deposit')[0]!.data.orders!;
+    world.restart({ lose: true });
+    await world.run(1);
+    expect(world.jobs('deposit')[0]!.data.orders).toEqual(before);
+  });
+
+  it('never reports done for something else under the name in the head', async () => {
     world = new World();
     await world.ready();
     const who = world.join(1);
     const [id] = await world.waiting([who]);
     await world.run(1);
-    const batch = world.jobs('deposit')[0]!.txId;
-    world.head.increment(batch, { silently: true });
-    world.head.snapshot.get(`${id}#0`)!.lovelace = ada(1);
+    const job = world.jobs('deposit')[0]!;
+    world.head.increment(job.txId, { silently: true });
+    world.head.snapshot.get(job.data.orders![0]!.head!)!.lovelace = ada(1);
     await world.run(2);
     expect(await world.status(id!)).toBe('batched');
+  });
+});
+
+describe('an order under a key that does not receive it', () => {
+  it('is left alone, and does not use up that key\'s withdrawals', async () => {
+    world = new World();
+    world.settings.withdrawalsPerDay = 1;
+    world.restart();
+    await world.ready();
+    const victim = inHead('victim');
+    const stranger = world.join('stranger');
+    const u = world.head.give(script.address, ada(3));
+    u.datum = encodeDataHex(withdrawDatum(withdrawOrder(stranger, { owner: victim.keyHash })));
+    await world.run(2);
+    expect(world.head.decommits).toHaveLength(0);
+    expect(await world.service.transfers(stranger.wallet)).toEqual([]);
+    await world.withdraw(victim, ada(3));
+    await world.run(1);
+    expect(world.head.decommits).toHaveLength(1);
+  });
+});
+
+describe('a decommit the node refuses', () => {
+  const refuseOnce = () => {
+    const decommit = world.head.decommit.bind(world.head);
+    const seen: string[] = [];
+    world.head.decommit = async (cbor) => {
+      seen.push(cbor);
+      return { ok: false, reason: 'DepositInFlight' };
+    };
+    return { seen, restore: () => (world.head.decommit = decommit) };
+  };
+
+  it('is not sent again, and its orders are free only when its upper bound passed', async () => {
+    world = new World();
+    await world.ready();
+    const who = inHead(1);
+    const node = refuseOnce();
+    const id = await world.withdraw(who, ada(4));
+    await world.run(1, 10);
+    node.restore();
+    await world.run(2, 10);
+    expect(node.seen).toHaveLength(1);
+    expect(world.head.decommits).toHaveLength(0);
+    expect(world.jobs('withdraw-head')).toHaveLength(1);
+    await world.run(1, 200);
+    await world.run(1, 10);
+    expect(world.head.decommits).toHaveLength(1);
+    world.head.finalizeDecommit();
+    await world.run(1);
+    expect(await world.status(id)).toBe('done');
+  });
+
+  it('and somebody sends again as an ordinary transaction is not reported as withdrawn', async () => {
+    world = new World();
+    await world.ready();
+    const who = inHead(1);
+    const node = refuseOnce();
+    const id = await world.withdraw(who, ada(4));
+    await world.run(1, 10);
+    node.restore();
+    // The node showed it, signed, to its clients.
+    expect(await world.head.submit(node.seen[0]!)).toEqual({ ok: true });
+    await world.run(1, 200);
+    await world.run(1, 10);
+    expect(await world.status(id)).toBe('cancelled');
+    expect(await world.service.pendingEvents(10)).toEqual([]);
+  });
+
+  it('is not sent while any deposit is being taken, a stranger\'s too', async () => {
+    world = new World();
+    await world.ready();
+    const who = inHead(1);
+    await world.withdraw(who, ada(4));
+    const theirs = 'ab'.repeat(32);
+    world.head.pending.set(theirs, { commits: [], deadline: world.chain.now + 3_600_000, activated: false });
+    world.head.activate(theirs);
+    await world.run(3, 10);
+    expect(world.head.decommits).toHaveLength(0);
+    world.head.pending.delete(theirs);
+    await world.run(1, 10);
+    expect(world.head.decommits).toHaveLength(1);
+  });
+});
+
+describe('a head whose ledger allows smaller outputs than L1', () => {
+  it('takes no deposits, and says why', async () => {
+    world = new World();
+    const params = world.head.params.bind(world.head);
+    world.head.params = async () => ({ ...(await params()), coinsPerUtxoByte: 100 });
+    await world.ready();
+    expect((await world.service.info()).paused).toBe(true);
+    await expect(world.deposit(world.join(1))).rejects.toMatchObject({ code: 'PAUSED' });
+    expect((await world.service.operatorStatus()).warnings.map((w) => w.code)).toContain('head-min-ada');
   });
 });
 

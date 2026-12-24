@@ -35,6 +35,8 @@ export interface JobOrder {
   recipient: string;
   amount: string;
   fee: string;
+  /** Deposits: the name of the output in the head, `txHash#index`. */
+  head?: string;
 }
 
 export interface JobData {
@@ -50,8 +52,8 @@ export interface JobData {
   refunded?: string[];
   /** Head withdrawal: the node took the request. */
   accepted?: boolean;
-  /** Head withdrawal: the head was busy with a deposit; send again after it. */
-  blocked?: boolean;
+  /** Head withdrawal: the node refused it, and may have shown it to its clients. */
+  refused?: boolean;
 }
 
 export interface Job {

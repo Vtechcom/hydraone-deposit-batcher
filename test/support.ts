@@ -2,6 +2,8 @@
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import type { DepositOrder, WithdrawOrder } from '../src/ports.ts';
 import {
@@ -19,8 +21,11 @@ import type { FeeWallet } from '../src/core/tx/batch.ts';
 
 const read = (name: string): unknown => JSON.parse(readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
 
-export const blueprint = read('../../contracts/plutus.json') as Blueprint;
-export const contractParams = read('../../contracts/preprod.json') as ContractParams;
+// The repository's contract, or another build of it: TEST_CONTRACT_DIR=<dir with both files>.
+const contracts = process.env['TEST_CONTRACT_DIR'] ?? fileURLToPath(new URL('../contracts', import.meta.url));
+const contract = (name: string): unknown => JSON.parse(readFileSync(join(contracts, name), 'utf8'));
+export const blueprint = contract('plutus.json') as Blueprint;
+export const contractParams = contract('preprod.json') as ContractParams;
 export const params = read('preprod-params.json') as ProtocolParams;
 export const b0 = read('preprod-b0-transactions.json') as {
   scripts: Record<string, string>;

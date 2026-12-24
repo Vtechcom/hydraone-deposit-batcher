@@ -119,7 +119,7 @@ export class Service implements BatcherCore {
       },
       broken: new Map(),
       stopping: false,
-      claims: new Map(),
+      headParams: null,
       resent: new Map(),
       warnings: new Map(),
     };
@@ -230,6 +230,7 @@ export class Service implements BatcherCore {
       head.status !== 'Open' ||
       !head.synced ||
       depositTiming(this.engine.script, head) !== null ||
+      this.engine.warnings.has('head-min-ada') ||
       this.engine.warnings.has('chain') ||
       !seen?.referenceScript ||
       seen.spendable - seen.reserved < this.#settings.pauseBelow
@@ -268,7 +269,8 @@ export class Service implements BatcherCore {
       .transfersByStatus('submitted', 'waiting')
       .filter((t) => t.kind === 'withdrawal').length;
     const batches = Math.ceil((queued + 1) / BATCH_SIZE);
-    const paid = headBusy(this.engine) ? WITHDRAWAL_BEHIND_DEPOSIT_SECONDS : WITHDRAWAL_SECONDS;
+    const behind = headBusy(this.engine, this.#seen?.pendingDeposits ?? []);
+    const paid = behind ? WITHDRAWAL_BEHIND_DEPOSIT_SECONDS : WITHDRAWAL_SECONDS;
     const turn = Math.max(msUntil(this.engine, 'decommit', batches) / 1000, (batches - 1) * WITHDRAWAL_SECONDS);
     return Math.ceil(turn) + paid;
   }
@@ -332,7 +334,7 @@ export class Service implements BatcherCore {
     this.#limit(wallet.paymentKeyHash);
     return this.#reach(async () => {
       const unripe = new Set(
-        this.engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.ref)),
+        this.engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.head)),
       );
       const coins = (await this.engine.head.utxos()).filter(
         (u) => u.address === request.address && !u.hasAssets && u.datum === undefined && !unripe.has(refOf(u)),

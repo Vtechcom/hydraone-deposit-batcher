@@ -5,6 +5,7 @@ import { enterpriseAddress, parseWalletAddress } from '../src/core/address.ts';
 import { ScriptFailed } from '../src/core/evaluate.ts';
 import { C, msToSlot, scriptHashOf, slotToMs, type Utxo } from '../src/core/ledger.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
+import { drawNames } from '../src/core/tx/batch.ts';
 import { buildCollect } from '../src/core/tx/collect.ts';
 import { buildRefund } from '../src/core/tx/player.ts';
 import { buildFeeRefund, buildRecovery, type FeeRefund } from '../src/core/tx/recover.ts';
@@ -38,9 +39,10 @@ const outputs = (cbor: string) => {
 
 describe('recovering a deposit the head did not take', () => {
   const deadline = Date.parse('2026-12-24T11:00:00Z');
-  const commits = [1, 2].map((n) => ({
-    txHash: 'aa'.repeat(32),
-    index: n,
+  // Random names, as a batch draws them: the Hydra validator sorts the rows by name.
+  const commits = drawNames(2).map((name, i) => ({ name, n: i + 1 })).map(({ name, n }) => ({
+    txHash: name,
+    index: 0,
     recipient: parseWalletAddress(player(n).wallet),
     lovelace: ada(5),
   }));
@@ -73,6 +75,24 @@ describe('recovering a deposit the head did not take', () => {
     expect(out[2]).toEqual({ address: player(1).wallet, lovelace: ada(1.5) });
     expect(out[3]!.lovelace).toBeGreaterThan(ada(0.9));
     expect(out).toHaveLength(5);
+  });
+
+  it('is refused by the Hydra validator for rows that are not in the order of their names', () => {
+    const turned = [...commits].reverse();
+    const other = encodeDataHex(hydraDepositDatum({ headId: HEAD_ID, deadline, commits: turned }));
+    const from = msToSlot(deadline) + 1;
+    expect(() =>
+      buildRecovery({
+        params,
+        wallet: feeWallet(),
+        deposit: { ...deposit(), datum: other },
+        commits: turned,
+        hydraScript: b0.hydraDepositScript,
+        refunds: [],
+        validFrom: from,
+        validTo: from + 120,
+      }),
+    ).toThrow(ScriptFailed);
   });
 
   it('is refused by the Hydra validator before the deadline', () => {

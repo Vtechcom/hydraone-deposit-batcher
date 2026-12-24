@@ -1,6 +1,8 @@
 // The two batches: deposits into the head, and withdrawals out of it (in the head, or on L1
 // for orders that got there when the head closed). Plus the reference script they use.
 
+import { randomBytes } from 'node:crypto';
+
 import type { DepositOrder, WithdrawOrder } from '../../ports.ts';
 import { enterpriseAddress, parseWalletAddress } from '../address.ts';
 import { action, feesDatum, hydraDepositDatum, type BatcherScript, type Commit } from '../contract.ts';
@@ -26,6 +28,18 @@ export const FEE_REFUND_LABEL = 7268;
 /** Pot UTxOs merged into one per batch; more would be somebody's dust. */
 const MAX_POTS = 3;
 
+/**
+ * Names for the outputs a batch makes in the head: 32 random bytes each, in increasing
+ * order, which the contract requires of the rows (Hydra sorts them by name at recovery).
+ * They are drawn anew for every attempt and are secret until the batch is sent: whoever
+ * knows one in advance can deposit under it and make the node refuse the batch.
+ */
+export function drawNames(count: number): string[] {
+  const names = new Set<string>();
+  while (names.size < count) names.add(randomBytes(32).toString('hex'));
+  return [...names].sort();
+}
+
 export interface BatchDepositInput {
   script: BatcherScript;
   referenceScript: Utxo;
@@ -34,6 +48,8 @@ export interface BatchDepositInput {
   operator: string;
   headId: string;
   orders: OrderUtxo<DepositOrder>[];
+  /** One per order, from `drawNames`; they go to the orders in the order of the inputs. */
+  names: string[];
   pots: Utxo[];
   /** POSIX ms. */
   deadline: number;
@@ -43,6 +59,8 @@ export interface BatchDepositInput {
 
 export interface BuiltBatchDeposit extends BuiltTx {
   commits: Commit[];
+  /** The orders in the order of the commits, each with the name it was given. */
+  rows: (OrderUtxo<DepositOrder> & { name: string })[];
   total: bigint;
   fees: bigint;
 }
@@ -53,9 +71,11 @@ export function buildBatchDeposit(input: BatchDepositInput): BuiltBatchDeposit {
   if (orders.length === 0) throw new Error('a batch needs at least one order');
   const pots = [...input.pots].sort((a, b) => (a.lovelace > b.lovelace ? -1 : 1)).slice(0, MAX_POTS);
 
-  const commits: Commit[] = orders.map((o) => ({
-    txHash: o.utxo.txHash,
-    index: o.utxo.index,
+  if (input.names.length !== orders.length) throw new Error('every order needs a name');
+  const rows = orders.map((o, i) => ({ utxo: o.utxo, order: o.order, name: `${input.names[i]!}#0` }));
+  const commits: Commit[] = orders.map((o, i) => ({
+    txHash: input.names[i]!,
+    index: 0,
     recipient: parseWalletAddress(o.order.recipient),
     lovelace: o.utxo.lovelace - o.order.fee,
   }));
@@ -102,7 +122,7 @@ export function buildBatchDeposit(input: BatchDepositInput): BuiltBatchDeposit {
     validTo: input.validTo,
     params,
   });
-  return { ...tx, commits, total, fees };
+  return { ...tx, commits, rows, total, fees };
 }
 
 const payouts = (orders: OrderUtxo<WithdrawOrder>[]) => {
@@ -131,6 +151,8 @@ export function buildHeadWithdraw(input: {
   orders: OrderUtxo<WithdrawOrder>[];
   /** The batcher's ADA-only UTxO in the head. */
   collateral: Utxo;
+  /** A node shows a decommit it refuses, signed, to its clients: it must not stay valid. */
+  validTo: number;
 }): BuiltTx {
   const { sorted, outputs } = payouts(input.orders);
   const utxos = sorted.map((o) => o.utxo);
@@ -142,6 +164,7 @@ export function buildHeadWithdraw(input: {
     collateral: [input.collateral],
     requiredSigners: [input.batcher],
     signatures: 1,
+    validTo: input.validTo,
     params: input.params,
     zeroFee: true,
   });
