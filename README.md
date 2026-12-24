@@ -4,8 +4,6 @@ Moves players' ADA between Cardano and a Hydra head, many players at a time.
 
 **Status: not released. An early prototype for the Cardano preprod testnet only. Not audited. Do not use it with real ADA.**
 
-The batching core (chain, head, transactions) is being written apart. In this tree the HTTP side runs against a clearly named development stub, which moves no money and does not start with `NODE_ENV=production`. What this file says about batching, refunds and fees describes the design the core follows.
-
 ## What it does
 
 - A player sends ADA to a script. The batcher gathers what is waiting into one deposit of the head.
@@ -13,6 +11,8 @@ The batching core (chain, head, transactions) is being written apart. In this tr
 - Money that no batch picked up can be taken back by its owner after a deadline.
 - Withdrawals work the same way in the other direction.
 - Fees stay on chain until the operator of the batcher collects them.
+
+The batcher acts only on orders whose owner is the key that receives the money. Anything else at its script is left for its owner to take back.
 
 ## Who has to be trusted for what
 
@@ -22,6 +22,7 @@ The batcher does not hold players' money while they deposit. **Once the money is
 | --- | --- |
 | The batcher stops | An order not yet batched: the player takes it back after `refund_after` (60 minutes by default). Already batched: the node still takes it into the head, or it is recovered after the deadline. |
 | The batcher's key leaks | Whoever holds it can make batches, but the money still goes only to the head and the recipients written in the orders, and fees go to the fee pot. The damage: delay, the ADA in the fee wallet, and the deposit fees of orders that then miss the head. Collecting fees needs another key. |
+| A stranger interferes with a batch | Small deposits into the same head can delay a batch, and a batch the head does not take is recovered with its fees given back. No money of a player can be taken this way. |
 | The batcher's API is taken over | It can hand a player a wrong transaction to sign. A client must read a transaction before signing it; the payment template of the HydraOne devkit is built to. |
 | The operator of the head is dishonest | **Players can lose money.** A head with one party is signed by one party. The batcher changes nothing about this. |
 
@@ -33,12 +34,14 @@ With the HydraOne connection, deposits are limited to games the HydraOne portal 
 
 A studio can run its own batcher next to its own head, from the same image. Its fees are then its own.
 
-You need:
+### What the operator prepares
 
-- A Hydra head on preprod, and a token of its node with full rights. The head runs with `--deposit-activation 10` and `--deposit-period 300`.
-- A Blockfrost-compatible API of preprod.
-- Two keys. The **batcher** key lives on the server: it signs batches and pays their fees. The **operator** key collects the fees: only its hash goes to the server, never the key.
-- ADA for the batcher: about 200 tADA in its L1 wallet (by default a warning below 60, and no new deposits below 40), and one ADA-only UTxO of at least 1 ADA in the head as collateral. The collateral is not spent. The wallet also publishes the contract's reference script once, which holds about 16 ADA, unless `SCRIPT_REFERENCE` names one.
+1. **A Hydra head on preprod** run with `--deposit-activation 10` and `--deposit-period 300`, and a token of its node with full rights. The head's `utxoCostPerByte` must not be below L1's, or the batcher takes no deposits.
+2. **A Blockfrost-compatible API of preprod** that says, at `/txs/{hash}/utxos`, which transaction spent an output (`consumed_by_tx`). The service cannot follow a deposit without it.
+3. **Two keys.** The **batcher** key lives on the server: it signs batches and pays their fees. The **operator** key collects the fees: only its hash goes to the server, never the key.
+4. **ADA in the batcher's L1 wallet**, the enterprise address of its key: about 200 tADA. By default the operator is warned below 60 and no deposits are taken below 40. On top of that the service publishes the contract's reference script once from this wallet, which holds about 16 ADA, unless `SCRIPT_REFERENCE` names one.
+5. **ADA in the node's own wallet**, which pays the increments and decrements of the head: warned below 30, deposits paused below 10.
+6. **One ADA-only UTxO of at least 1 ADA in the head at the batcher's address**, the collateral of withdrawals; it is not spent. The simplest way to put it there is a deposit to that address through `POST /v1/deposits`, signed with the batcher key. Without it withdrawals wait, and the status says `head-collateral`.
 
 ```bash
 cp .env.example .env   # fill it in
@@ -54,7 +57,22 @@ Choose the build pack **Docker Compose**, not Dockerfile: Compose stops the old 
 
 **With Cloudflare in front.** The proxy of Coolify then sees Cloudflare, so the last entry of `X-Forwarded-For` is Cloudflare's and all players would share one rate limit. Set `TRUSTED_PROXY_HEADER=cf-connecting-ip`. This is only safe when the server cannot be reached around Cloudflare (a firewall that admits only Cloudflare's addresses, or a tunnel); otherwise anyone can write that header and be a new client with every request.
 
-The image builds on amd64 and arm64. Data is in the volume `batcher-data` at `/data`. If it is lost, what is waiting is read again from the chain, and the list of games comes again from the HydraOne portal; only past history is gone.
+The image builds on amd64 and arm64. Data is in the volume `batcher-data` at `/data`. If it is lost, what is waiting or on its way is read again from the chain, and the list of games comes again from the HydraOne portal. Past history is gone, a transfer that finished while the data was lost is not reported, and the daily limits start over.
+
+## Collecting fees
+
+Fees add up in an output at the script, marked with the batcher's and the operator's key hashes. Only the operator key can spend it, so this is run on the operator's own machine, never on the server. It needs Node 24, this repository, and at least 2 ADA at the enterprise address of the operator key, which pays the network fee and serves as collateral.
+
+```bash
+pnpm install && pnpm build
+CARDANO_NETWORK=preprod \
+L1_API_URL=https://…/api/v0 L1_API_KEY=… \
+OPERATOR_SIGNING_KEY_FILE=operator.skey \
+node dist/core/cli.js fees collect          # shows what it would do
+node dist/core/cli.js fees collect --yes    # with the same variables: sends it
+```
+
+The fees go to the enterprise address of the operator key, or to `--to <address>`. One run takes up to 20 outputs; run it again for the rest. The operator pays the network fees of batches in advance from the fee wallet and collects to make it up.
 
 ## Variables
 
@@ -65,16 +83,22 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `CARDANO_NETWORK` | yes | `preprod`. Nothing else is accepted. |
 | `HYDRA_NODE_URL` | yes | The head's node: `ws://`, `wss://`, `http://` or `https://`. |
 | `HYDRA_NODE_TOKEN` | yes, secret | A token of the node with full rights. |
-| `L1_API_URL` | yes | A Blockfrost-compatible API of preprod. |
-| `L1_API_KEY` | yes, secret | Its key. |
+| `L1_API_URL` | yes | A Blockfrost-compatible API of preprod, with `/api/v0` if the provider has it in its paths. |
+| `L1_API_KEY` | yes, secret | Its key, sent as `project_id`. |
 | `BATCHER_SIGNING_KEY` | yes, secret | The batcher's key: bech32, a cardano-cli key file (its JSON or `cborHex`), or 64 hex characters. |
-| `OPERATOR_KEY_HASH` | yes | 56 hex characters. |
+| `OPERATOR_KEY_HASH` | yes | 56 hex characters. It may not be the batcher's. |
 | `DEPOSIT_FEE_LOVELACE` | yes | The fee of one deposit. 1500000 (1.5 ADA) is the default the design suggests. |
+| `L1_REQUESTS_PER_SECOND` | no | 4. |
 | `MAX_DEPOSIT_LOVELACE` | no | The largest deposit, 500000000 (500 ADA). At least 3 ADA. |
 | `PAUSE_BELOW_LOVELACE` | no | No new deposits below this much in the fee wallet. 10 ADA and the fees of a full batch of 20: 40000000 with the fee above. |
 | `WARN_BELOW_LOVELACE` | no | The operator is warned below this much. 1.5 times the level above: 60000000. |
-| `WITHDRAWALS_PER_DAY` | no | Withdrawals of one owner in 24 hours, 10. A withdrawal over it waits. |
+| `NODE_WALLET_PAUSE_BELOW_LOVELACE` | no | No new deposits below this much in the node's wallet, 10000000. |
+| `NODE_WALLET_WARN_BELOW_LOVELACE` | no | The operator is warned below this much, 30000000. |
+| `WITHDRAWALS_PER_DAY` | no | Withdrawals of one key in 24 hours, 10. A withdrawal over it waits. |
+| `WITHDRAWAL_BATCHES_BURST` | no | Withdrawal batches the head may make at once, 6. |
+| `WITHDRAWAL_BATCH_REFILL_SECONDS` | no | Seconds until it may make one more, 300. Orders that are on L1 are batched once per this period. |
 | `SCRIPT_REFERENCE` | no | `txHash#index` of the reference script. Without it the service publishes one itself from the fee wallet. |
+| `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` | no | The compiled validator and its parameters, `contracts/plutus.json` and `contracts/preprod.json`. |
 | `CONTROL_PLANE_KEY_ID`, `CONTROL_PLANE_SECRET` | HydraOne only | The key the HydraOne portal signs the admin API with (secret: at least 16 characters). Without them the admin API answers 404, and every game and origin may deposit. |
 | `HYDRAONE_WEBHOOK_URL`, `HYDRAONE_WEBHOOK_KEY_ID`, `HYDRAONE_WEBHOOK_SECRET` | HydraOne only | Where finished transfers are reported (`https://`), and the credential for it. Without them nothing is sent. |
 | `TRUSTED_PROXY_HEADER` | no | The header a proxy in front writes the client's address into; its last entry is used. `none` trusts nothing. The service trusts nothing unless told; `docker-compose.yml` sets `x-forwarded-for` for Coolify's proxy. With Cloudflare in front, see above. Never set it without a proxy that writes the header. |
@@ -82,9 +106,11 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `RATE_LIMIT_ADDRESS_PER_MINUTE` | no | Deposits, and separately withdrawals, one client may have built for one wallet, 10. |
 | `PORT`, `DATA_DIR` | no | 3000 and `./data` (`/data` in the image). |
 
+`fees collect` reads `CARDANO_NETWORK`, `L1_API_URL`, `L1_API_KEY`, `L1_REQUESTS_PER_SECOND`, `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` and `OPERATOR_SIGNING_KEY`, the operator's key itself, which the service never reads.
+
 `HYDRA_NODE_URL` and `L1_API_URL` may be without TLS, for a node or API on the same Docker network. The token or key then crosses that network in the clear, and the service says so once at start when the host is not the machine itself.
 
-Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_FILE`, `BATCHER_SIGNING_KEY_FILE`, `CONTROL_PLANE_SECRET_FILE`, `HYDRAONE_WEBHOOK_SECRET_FILE`. `docker-compose.yml` insists on the plain variables, so files are for `docker run` or a compose file of your own.
+Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_FILE`, `BATCHER_SIGNING_KEY_FILE`, `OPERATOR_SIGNING_KEY_FILE`, `CONTROL_PLANE_SECRET_FILE`, `HYDRAONE_WEBHOOK_SECRET_FILE`. `docker-compose.yml` insists on the plain variables, so files are for `docker run` or a compose file of your own.
 
 ## Operating it
 
@@ -92,19 +118,21 @@ Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_F
 
 **State.** `GET /v1/info` says whether deposits are paused. With the HydraOne connection, the signed `GET /v1/admin/status` also gives the head's status, the balances of the fee wallet and the fee pot, the running batch and warnings.
 
-**When deposits are paused.** The batcher stops taking new deposits when the fee wallet is below `PAUSE_BELOW_LOVELACE`, the node is not in sync, or the head is not `Open`. Withdrawals and refunds are still accepted. Look at the logs and, if connected, the status: top up the fee wallet, or bring the node or the head back. Nothing needs to be done for players whose orders are waiting.
+**When deposits are paused.** The batcher stops taking new deposits when the fee wallet or the node's wallet is below its limit, the node is not in sync, the head is not `Open`, the node's deposit period does not fit the contract, or the head's `utxoCostPerByte` is below L1's. Withdrawals and refunds are still accepted. The logs and, if connected, the warnings of the status say which. Nothing needs to be done for players whose orders are waiting.
+
+**Withdrawals in a rush.** Each withdrawal batch costs the node's wallet a decrement, and anybody who can reach the head can write an order into it. So the head has a budget: a quiet head pays out at once, and once the burst is used up orders gather into batches of 20, one per refill period, the keys with the fewest orders waiting going first. A waiting withdrawal can be taken back through `POST /v1/refunds`.
+
+**Requests to the L1 API.** With nothing going on the service reads the script address every 30 seconds and the wallets every 5 minutes, about 3,600 requests a day. While something is under way it reads them about every 10 seconds.
 
 **Reports to HydraOne.** A finished transfer is reported until it is accepted. No answer, 5xx, 401, 403, 404, 408, 425 and 429 are tried again, with growing delays for about 22 hours, so that a wrong secret, a drifting clock or a portal being deployed loses nothing if it is mended in that time. Any other refusal is final. While events wait or were given up, `warnings` of `/v1/admin/status` has a `WEBHOOK_DELIVERY` line with both counts and the last failure; the logs have each one.
 
 **Refunds.** A deposit the head did not take in time is recovered by the service, to each player's own L1 wallet, with the fee paid back from the fee wallet. A deposit that no batch picked up can be taken back by its owner after `refund_after`, with a transaction from `POST /v1/refunds` that they sign. If the batcher is gone, the contract still lets the owner spend the order, but building that transaction then needs another tool, which this repository does not offer.
 
-**Collecting fees.** Fees add up in one output at the script, marked with the batcher's and the operator's key hashes. Only the operator key can spend it, so it is done on the operator's own machine with that key, never on the server. The command for it (`fees collect`) comes with the core and is not in this tree yet. The operator pays the network fees of batches in advance from the fee wallet and collects to make it up.
-
 **Stopping and upgrading.** On `SIGTERM` the service stops taking requests, saves its state and exits within 30 seconds. A batch already sent is followed up after the restart.
 
 ## API
 
-Lovelace is a string of digits in JSON, a time is ISO 8601. Errors are `{ "error": { "code", "message" } }` with a message that can be shown to a player.
+Lovelace is a string of digits in JSON, a time is ISO 8601. A deposit is at least 3 ADA, a withdrawal at least 1.6 ADA. Errors are `{ "error": { "code", "message" } }` with a message that can be shown to a player.
 
 | Endpoint | |
 | --- | --- |
@@ -126,10 +154,12 @@ Node 24 and pnpm.
 
 ```bash
 pnpm install
-pnpm test          # unit and HTTP tests against a fake core
-pnpm test:docker   # builds the image and runs it under compose
+pnpm test          # transactions against the compiled validator, the loop on a fake chain and head, HTTP
+pnpm test:docker   # builds the image and runs it under compose, node and chain unreachable
 pnpm lint && pnpm typecheck && pnpm build
 ```
+
+The tests take the validator from `contracts/`; `TEST_CONTRACT_DIR=<dir with plutus.json and preprod.json>` runs them against another build. The contract has its own tests and build in [`contracts/`](contracts/).
 
 ## License
 
