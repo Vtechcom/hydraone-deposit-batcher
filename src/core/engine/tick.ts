@@ -2,15 +2,18 @@
 // can be started. Every step leaves the store in a state the next pass can continue from.
 
 import { ChainUnavailable } from '../chain/api.ts';
+import { enterpriseAddress } from '../address.ts';
 import { HeadUnavailable } from '../head/api.ts';
 import { msToSlot, parseRef, type ProtocolParams, type Utxo } from '../ledger.ts';
 import { readOrder } from '../contract.ts';
 import { buildReferenceScript } from '../tx/batch.ts';
 import {
+  busyOnL1,
   close,
   depositTiming,
   feeWallet,
   headMinAdaTooLow,
+  nodeWalletLow,
   holdsLease,
   reservedLovelace,
   send,
@@ -33,17 +36,30 @@ export interface Seen {
   feeFund: bigint;
   referenceScript: Utxo | null;
   pendingDeposits: string[];
+  /** Something is under way or waiting: the next pass should not be long. */
+  busy: boolean;
 }
 
+/** How old a reading may be while nothing is going on. */
+const SCRIPT_IDLE_MS = 30_000;
+const WALLET_IDLE_MS = 5 * 60 * 1000;
+/** The node's wallet empties slowly. */
+const NODE_WALLET_MS = 5 * 60 * 1000;
+
+const fresh = (engine: Engine, reading: { at: number } | null, ttl: number): boolean =>
+  reading !== null && !engine.stale && engine.now() - reading.at < ttl;
+
+/** The script and the head; the chain's time and the wallets follow in `readMoney`. */
 async function readWorld(engine: Engine): Promise<World> {
   const head = engine.head.state();
   const open = head.status === 'Open';
-  const [params, tip, script, wallet] = [
-    await engine.chain.params(),
-    await engine.chain.tip(),
-    await engine.chain.utxos(engine.script.address),
-    await engine.chain.utxos(engine.batcher.address),
-  ];
+  const params = await engine.chain.params();
+  const cached = engine.read.script;
+  const ttl = cached && !busyOnL1(engine, cached.value) ? SCRIPT_IDLE_MS : 0;
+  if (!fresh(engine, cached, ttl)) {
+    engine.read.script = { at: engine.now(), value: await engine.chain.utxos(engine.script.address) };
+  }
+  const script = engine.read.script!.value;
   let snapshot: Utxo[] | null = null;
   let pendingDeposits: string[] | null = null;
   if (open) {
@@ -58,7 +74,31 @@ async function readWorld(engine: Engine): Promise<World> {
     }
   }
   const headParams = open ? await readHeadParams(engine) : null;
-  return { params, tipSlot: tip.slot, head, script, wallet, snapshot, pendingDeposits, headParams };
+  const tipSlot = msToSlot(engine.now());
+  return { params, tipSlot, head, script, wallet: [], snapshot, pendingDeposits, headParams };
+}
+
+/**
+ * The fee wallet, the chain's time and the node's wallet. While nothing is going on the
+ * time is taken from the clock and the fee wallet is read every five minutes.
+ */
+async function readMoney(engine: Engine, world: World): Promise<boolean> {
+  const busy = engine.stale || busyOnL1(engine, world.script);
+  if (busy) world.tipSlot = (await engine.chain.tip()).slot;
+  if (!fresh(engine, engine.read.wallet, busy ? 0 : WALLET_IDLE_MS)) {
+    engine.read.wallet = { at: engine.now(), value: await engine.chain.utxos(engine.batcher.address) };
+  }
+  world.wallet = engine.read.wallet!.value;
+  const keyHash = world.head.nodeKeyHash;
+  const node = engine.read.nodeWallet;
+  if (keyHash && !(node?.keyHash === keyHash && fresh(engine, node, NODE_WALLET_MS))) {
+    const lovelace = (await engine.chain.utxos(enterpriseAddress(keyHash)))
+      .filter((u) => !u.hasAssets && u.refScriptHash === undefined)
+      .reduce((sum, u) => sum + u.lovelace, 0n);
+    engine.read.nodeWallet = { at: engine.now(), keyHash, lovelace };
+  }
+  engine.stale = false;
+  return busy;
 }
 
 /** The head's ledger parameters change rarely. */
@@ -85,11 +125,15 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
   const { hash, cbor } = engine.script;
   const override = engine.settings.scriptReference;
   if (override) {
+    const known = engine.read.reference;
+    if (known?.value && engine.now() - known.at < WALLET_IDLE_MS) return known.value;
     const { txHash, index } = parseRef(override);
     const output = (await engine.chain.transaction(txHash))?.outputs[index];
     const good = output && output.consumedBy === null && output.refScriptHash === hash;
     warn(engine, 'reference-script', good ? null : 'SCRIPT_REFERENCE does not hold the validator of this service');
-    return good ? { ...output, refScript: cbor } : null;
+    const value = good ? { ...output, refScript: cbor } : null;
+    engine.read.reference = { at: engine.now(), value };
+    return value;
   }
   const found = world.wallet.find((u) => u.refScriptHash === hash);
   const jobs = engine.store.openJobs('reference');
@@ -130,6 +174,20 @@ function survey(engine: Engine, world: World): void {
   );
   if (world.head.status === 'Open') warn(engine, 'deposit-timing', depositTiming(engine.script, world.head));
   const { head, settings } = { head: world.head, settings: engine.settings };
+  const node = engine.read.nodeWallet?.lovelace;
+  warn(
+    engine,
+    'node-wallet',
+    node === undefined
+      ? head.status === 'Open'
+        ? 'the node did not name its Cardano key: its wallet, which pays increments and decrements, is not watched'
+        : null
+      : nodeWalletLow(engine)
+        ? `the node's wallet holds ${node} lovelace, under ${settings.nodeWalletPauseBelow}: deposits are paused`
+        : node < settings.nodeWalletWarnBelow
+          ? `the node's wallet holds ${node} lovelace, under ${settings.nodeWalletWarnBelow}`
+          : null,
+  );
   warn(
     engine,
     'head',
@@ -172,13 +230,14 @@ export async function tick(engine: Engine): Promise<Seen | null> {
     // An empty database learns what is in flight before it starts anything.
     if (engine.store.meta('rebuilt_at') === null) await attempt(engine, 'rebuild', () => rebuild(engine));
     const ready = engine.store.meta('rebuilt_at') !== null;
+    await attempt(engine, 'discover', async () => discover(engine, world));
+    const busy = await readMoney(engine, world);
     survey(engine, world);
     let reference: Utxo | null = null;
     await attempt(engine, 'reference-publish', async () => {
       reference = await referenceScript(engine, world);
     });
 
-    await attempt(engine, 'discover', async () => discover(engine, world));
     await attempt(engine, 'follow-deposits', () => followDeposits(engine, world));
     await attempt(engine, 'follow-withdrawals', () => followWithdrawals(engine, world));
     await attempt(engine, 'follow-players', () => followPlayers(engine, world));
@@ -199,6 +258,8 @@ export async function tick(engine: Engine): Promise<Seen | null> {
       feeFund: feeFund(engine, world),
       referenceScript: reference,
       pendingDeposits: world.pendingDeposits ?? [],
+      // A withdrawal in the head needs no more of L1, but should not wait long for a pass.
+      busy: busy || engine.store.transfersByStatus('submitted', 'waiting', 'batched').length > 0,
     };
   } catch (error) {
     if (!(error instanceof ChainUnavailable) && !(error instanceof HeadUnavailable)) throw error;

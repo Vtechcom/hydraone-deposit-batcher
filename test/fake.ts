@@ -11,7 +11,7 @@ import { evaluate } from '../src/core/evaluate.ts';
 import type { HeadApi, HeadEvent, HeadState } from '../src/core/head/api.ts';
 import { C, minAda, msToSlot, refOf, sortInputs, type ProtocolParams, type Utxo } from '../src/core/ledger.ts';
 import { toHex } from '../src/core/plutus.ts';
-import { b0, params as preprod, script, txHash } from './support.ts';
+import { b0, params as preprod, script, signer, txHash } from './support.ts';
 
 export const HYDRA = enterpriseAddress(script.hydraDepositHash, true);
 
@@ -184,6 +184,8 @@ export class FakeChain implements ChainApi {
   readonly submitted: { txId: string; cbor: string }[] = [];
   /** Set to make calls fail. */
   down = false;
+  /** How often each thing was asked for. */
+  readonly calls = new Map<string, number>();
   /** Set to lose transactions instead of queueing them. */
   dropping = false;
   onBlock: (txIds: string[]) => void = () => {};
@@ -256,10 +258,12 @@ export class FakeChain implements ChainApi {
   }
   async tip() {
     this.#reach();
+    this.calls.set('tip', (this.calls.get('tip') ?? 0) + 1);
     return { slot: this.slot };
   }
   async utxos(address: string) {
     this.#reach();
+    this.calls.set(address, (this.calls.get(address) ?? 0) + 1);
     return this.unspent(address);
   }
   async transaction(id: string): Promise<TxOnChain | null> {
@@ -318,10 +322,14 @@ export class FakeChain implements ChainApi {
 
 const headParams: ProtocolParams = { ...preprod, minFeeA: 0, minFeeB: 0, priceMem: 0, priceStep: 0, refScriptFeePerByte: 0 };
 
+/** The node's Cardano key: its wallet pays increments and decrements. */
+export const nodeKey = signer('node');
+
 export class FakeHead implements HeadApi {
   readonly headId: string;
   status: HeadState['status'] = 'Open';
   synced = true;
+  nodeKeyHash: string | null = nodeKey.keyHash;
   readonly snapshot = new Map<string, Utxo>();
   readonly pending = new Map<string, { commits: Commit[]; deadline: number; activated: boolean }>();
   decommitting: Utxo[] | null = null;
@@ -403,6 +411,7 @@ export class FakeHead implements HeadApi {
       synced: this.synced,
       depositPeriodMs: 300_000,
       depositActivationMs: 10_000,
+      nodeKeyHash: this.nodeKeyHash,
     };
   }
   async utxos() {

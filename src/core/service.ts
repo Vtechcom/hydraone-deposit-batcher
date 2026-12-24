@@ -23,7 +23,7 @@ import {
 import { enterpriseAddress, parseWalletAddress, walletBech32 } from './address.ts';
 import { ChainUnavailable, SubmitRejected, type ChainApi } from './chain/api.ts';
 import { readOrder, withdrawDatum, type BatcherScript } from './contract.ts';
-import { depositTiming, inputsOf, LEASE_MS, type Engine, type EngineSettings, type Log } from './engine/context.ts';
+import { depositTiming, inputsOf, nodeWalletLow, LEASE_MS, type Engine, type EngineSettings, type Log } from './engine/context.ts';
 import { msUntil } from './engine/budget.ts';
 import { headBusy } from './engine/deposits.ts';
 import { refundAddress } from './engine/players.ts';
@@ -50,8 +50,9 @@ export interface ServiceDeps {
   gate: GameGate;
   now?: () => number;
   log?: Log;
-  /** How long the loop rests when nothing happens. */
+  /** How long the loop rests while something is under way, and while nothing is. */
   intervalMs?: number;
+  idleIntervalMs?: number;
 }
 
 /** Leaves the HTTP side time to drain within the 30 seconds of the container. */
@@ -88,6 +89,7 @@ export class Service implements BatcherCore {
   readonly #gate: GameGate;
   readonly #settings: ServiceSettings;
   readonly #interval: number;
+  readonly #idleInterval: number;
   #seen: Seen | null = null;
   #active = false;
   #running = false;
@@ -100,6 +102,7 @@ export class Service implements BatcherCore {
     this.#gate = deps.gate;
     this.#settings = deps.settings;
     this.#interval = deps.intervalMs ?? 10_000;
+    this.#idleInterval = deps.idleIntervalMs ?? 30_000;
     this.engine = {
       chain: deps.chain,
       head: deps.head,
@@ -120,6 +123,8 @@ export class Service implements BatcherCore {
       broken: new Map(),
       stopping: false,
       headParams: null,
+      read: { script: null, wallet: null, nodeWallet: null, reference: null },
+      stale: false,
       resent: new Map(),
       warnings: new Map(),
     };
@@ -165,7 +170,7 @@ export class Service implements BatcherCore {
       if (!this.#running) break;
       await new Promise<void>((resolve) => {
         if (this.#woken) return resolve();
-        const timer = setTimeout(resolve, this.#interval);
+        const timer = setTimeout(resolve, this.restMs());
         this.#wake = () => {
           clearTimeout(timer);
           resolve();
@@ -175,6 +180,17 @@ export class Service implements BatcherCore {
       this.#woken = false;
     }
     clearInterval(renew);
+  }
+
+  /** How long the loop rests before the next pass, unless something wakes it. */
+  restMs(): number {
+    return this.#seen && !this.#seen.busy ? this.#idleInterval : this.#interval;
+  }
+
+  /** Something changed that the next pass should read now. */
+  #wakeUp(): void {
+    this.#woken = true;
+    this.#wake?.();
   }
 
   /** One pass of the loop, never two at a time. */
@@ -201,8 +217,7 @@ export class Service implements BatcherCore {
     else if (event.tag === 'CommitFinalized') events.finalized.add(event.depositTxId);
     else if (event.tag === 'DecommitFinalized') events.decommitFinalizedAt = this.engine.now();
     else if (event.tag === 'DecommitInvalid') events.refused.set(event.txId, event.reason);
-    this.#woken = true;
-    this.#wake?.();
+    this.#wakeUp();
   }
 
   // ---- what the API asks -----------------------------------------------------------------
@@ -231,6 +246,7 @@ export class Service implements BatcherCore {
       !head.synced ||
       depositTiming(this.engine.script, head) !== null ||
       this.engine.warnings.has('head-min-ada') ||
+      nodeWalletLow(this.engine) ||
       this.engine.warnings.has('chain') ||
       !seen?.referenceScript ||
       seen.spendable - seen.reserved < this.#settings.pauseBelow
@@ -506,6 +522,7 @@ export class Service implements BatcherCore {
       await this.#deliver(signed, transfer.kind === 'withdrawal', () =>
         store.setStatus(transfer.ref, 'created', { signedCbor: null }),
       );
+      this.#submitted();
       return result;
     }
     if (cancel) {
@@ -513,9 +530,15 @@ export class Service implements BatcherCore {
       const signed = witnessed(cancel.unsignedCbor, request, cancel.owner);
       store.saveCancel({ ...cancel, signedCbor: signed, status: 'sent' });
       await this.#deliver(signed, cancel.inHead, () => store.saveCancel(cancel));
+      this.#submitted();
       return result;
     }
     throw new BatcherError('NOT_FOUND', 'This transaction was not built here. Start again.');
+  }
+
+  #submitted(): void {
+    this.engine.stale = true;
+    this.#wakeUp();
   }
 
   /** `undo` when it is known not to have been accepted. */

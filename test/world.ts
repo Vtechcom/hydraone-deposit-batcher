@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Service, type ServiceSettings } from '../src/core/service.ts';
 import { Store } from '../src/core/store.ts';
 import { defaultPauseBelow } from '../src/core/settings.ts';
-import { FakeChain, FakeHead } from './fake.ts';
+import { FakeChain, FakeHead, nodeKey } from './fake.ts';
 import { ada, batcher, HEAD_ID, operator, player, script, type Player } from './support.ts';
 
 export const settings: ServiceSettings = {
@@ -34,6 +34,7 @@ export class World {
   constructor({ funds = [ada(150), ada(20)] } = {}) {
     for (const lovelace of funds) this.chain.fund(batcher.address, lovelace);
     this.head.give(batcher.address, ada(2));
+    this.chain.fund(nodeKey.address, ada(100));
     this.restart();
   }
 

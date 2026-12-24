@@ -11,6 +11,8 @@ export interface HeadState {
   /** From the node's own settings; null until it said. */
   depositPeriodMs: number | null;
   depositActivationMs: number | null;
+  /** The key hash of the node's Cardano key, whose wallet pays increments and decrements. */
+  nodeKeyHash: string | null;
 }
 
 export type HeadEvent =

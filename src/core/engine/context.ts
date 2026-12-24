@@ -59,6 +59,15 @@ export interface Engine {
   stopping: boolean;
   /** The head's ledger parameters and when they were read. */
   headParams: { at: number; value: ProtocolParams } | null;
+  /** What was read of L1 and when: when nothing is going on it is not read every pass. */
+  read: {
+    script: { at: number; value: Utxo[] } | null;
+    wallet: { at: number; value: Utxo[] } | null;
+    nodeWallet: { at: number; keyHash: string; lovelace: bigint } | null;
+    reference: { at: number; value: Utxo | null } | null;
+  };
+  /** A player just sent something: read it all at the next pass. */
+  stale: boolean;
   /** When an unconfirmed player transaction was last sent again. */
   resent: Map<string, number>;
   warnings: Map<string, OperatorWarning>;
@@ -110,6 +119,23 @@ export function depositTiming(script: BatcherScript, head: HeadState): string | 
  */
 export const headMinAdaTooLow = (world: { params: ProtocolParams; headParams: ProtocolParams | null }): boolean =>
   world.headParams !== null && world.headParams.coinsPerUtxoByte < world.params.coinsPerUtxoByte;
+
+/** True when the node's wallet is known to be too low to take another deposit. */
+export const nodeWalletLow = (engine: Engine): boolean =>
+  engine.read.nodeWallet !== null && engine.read.nodeWallet.lovelace < engine.settings.nodeWalletPauseBelow;
+
+/**
+ * Something on L1 is under way or waiting to be: the chain is then read every pass, its
+ * time and the fee wallet included.
+ */
+export function busyOnL1(engine: Engine, script: readonly Utxo[]): boolean {
+  const { store } = engine;
+  if (store.openJobs().length || store.debts().length || store.sentCancels().some((c) => !c.inHead)) return true;
+  const atScript = new Set(script.map(refOf));
+  return store
+    .transfersByStatus('submitted', 'waiting', 'batched')
+    .some((t) => t.kind === 'deposit' || atScript.has(t.ref));
+}
 
 export const RESEND_MS = 30_000;
 /** How far past its upper bound a transaction must be, unseen, before it is given up. */

@@ -17,6 +17,7 @@ import {
   depositTiming,
   depositWindow,
   headMinAdaTooLow,
+  nodeWalletLow,
   EXPIRY_MARGIN_SLOTS,
   feeWallet,
   holdsLease,
@@ -275,7 +276,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
   if (head.status !== 'Open' || !head.synced || !head.headId || !laneFree(engine)) return;
   const timing = depositTiming(engine.script, head);
   warn(engine, 'deposit-timing', timing);
-  if (timing || !world.snapshot || headMinAdaTooLow(world)) return;
+  if (timing || !world.snapshot || headMinAdaTooLow(world) || nodeWalletLow(engine)) return;
   const spendable = spendableLovelace(world) - reservedLovelace(engine, params);
   if (spendable < engine.settings.pauseBelow) return;
 

@@ -114,10 +114,16 @@ describe('the node', () => {
       headStatus: 'Open',
       hydraHeadId: 'cd'.repeat(28),
       chainSyncedStatus: 'CatchingUp',
-      env: { depositPeriod: 300, depositActivation: 10 },
+      env: { depositPeriod: 300, depositActivation: 10, participants: ['12'.repeat(28), '34'.repeat(28)] },
     });
     await until(() => head.state().status === 'Open');
-    expect(head.state()).toMatchObject({ synced: false, depositPeriodMs: 300_000, depositActivationMs: 10_000 });
+    expect(head.state()).toMatchObject({
+      synced: false,
+      depositPeriodMs: 300_000,
+      depositActivationMs: 10_000,
+      // The node's own key is the first participant.
+      nodeKeyHash: '12'.repeat(28),
+    });
 
     node.send({ tag: 'NodeSynced' });
     node.send({ tag: 'PostTxOnChainFailed', postTxError: {} });

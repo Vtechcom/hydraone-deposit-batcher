@@ -24,7 +24,7 @@ interface NodeMessage {
   hydraHeadId?: string;
   headStatus?: string;
   chainSyncedStatus?: string;
-  env?: { depositPeriod?: number | string; depositActivation?: number | string };
+  env?: { depositPeriod?: number | string; depositActivation?: number | string; participants?: unknown[] };
   depositTxId?: string;
   decommitTx?: { cborHex?: string; txId?: string };
   decommitInvalidReason?: { tag?: string };
@@ -38,6 +38,12 @@ const STATUSES: Record<string, HeadStatus> = {
   HeadIsClosed: 'Closed',
   ReadyToFanout: 'FanoutPossible',
   HeadIsFinalized: 'Idle',
+};
+
+/** The node lists its own key first among the participants of the head (hydra-node 2.5.0). */
+const ownKey = (participants: unknown[] | undefined): string | null => {
+  const first = participants?.[0];
+  return typeof first === 'string' && /^[0-9a-f]{56}$/.test(first) ? first : null;
 };
 
 /**
@@ -122,6 +128,7 @@ export function createHeadClient(options: HeadOptions): HeadApi {
     synced: false,
     depositPeriodMs: null,
     depositActivationMs: null,
+    nodeKeyHash: null,
   };
   let socket: WebSocket | undefined;
   let running = false;
@@ -139,6 +146,7 @@ export function createHeadClient(options: HeadOptions): HeadApi {
         synced: message.chainSyncedStatus === 'InSync',
         depositPeriodMs: millis(message.env?.depositPeriod),
         depositActivationMs: millis(message.env?.depositActivation),
+        nodeKeyHash: ownKey(message.env?.participants),
       };
     } else if (tag === 'NodeSynced' || tag === 'NodeUnsynced') {
       state = { ...state, synced: tag === 'NodeSynced' };
