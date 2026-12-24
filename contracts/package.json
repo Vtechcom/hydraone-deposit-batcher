@@ -1,0 +1,19 @@
+{
+  "name": "@vtechcom/deposit-batcher-contracts",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "aiken check && vitest run",
+    "build": "aiken build",
+    "measure": "node tools/measure.mjs"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@hydra-sdk/cardano-wasm": "1.0.0"
+  }
+}
