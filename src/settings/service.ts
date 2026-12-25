@@ -2,7 +2,7 @@
 // setting is written into the configuration between two cycles; a connection setting is stored
 // and the application is then made again from what is stored (host.ts).
 
-import type { BatchRow, Change, Check, Setting, SettingGroup, Text } from '../console/contract.ts';
+import type { Change, Check, Setting, SettingGroup, Text } from '../console/contract.ts';
 import { ConfigError, loadConfig, readFile, webOrigin, type Config, type ReadSecretFile } from '../config.ts';
 import { MAX_FEE } from '../core/settings.ts';
 import { HttpError, unavailable } from '../http/respond.ts';
@@ -51,9 +51,6 @@ export interface SettingsDeps {
 
 const MAX_VALUE = 4096;
 const GROUP_IDS: SettingGroup['id'][] = ['limits', 'pace', 'connection', 'readonly'];
-/** Batches made for one head: it may not be changed while one is open. */
-const HEAD_BOUND = new Set(['deposit', 'withdraw-head', 'withdraw-l1']);
-
 /** Without what an address may carry beside where it points. */
 export function maskUrl(value: string): string {
   if (!URL.canParse(value)) return value;
@@ -90,14 +87,17 @@ export class Settings {
 
   view(): { groups: SettingGroup[]; ignoresStored: boolean } {
     const changedAt = this.#deps.database.changedAt();
+    const rows = new Set(this.#deps.database.rows().map((row) => row.name));
     const groups = GROUP_IDS.map((id) => ({
       id,
-      settings: DEFINITIONS.filter((d) => d.group === id).map((d) => this.#setting(d, changedAt.get(d.name) ?? null)),
+      settings: DEFINITIONS.filter((d) => d.group === id).map((d) =>
+        this.#setting(d, changedAt.get(d.name) ?? null, rows.has(d.name) && !this.#stored.has(d.name)),
+      ),
     }));
     return { groups, ignoresStored: this.#deps.config.ignoreStored };
   }
 
-  #setting(definition: Definition, changedAt: number | null): Setting {
+  #setting(definition: Definition, changedAt: number | null, leftOut: boolean): Setting {
     const { env, config } = this.#deps;
     const { name, type, applies, min, max } = definition;
     const value = definition.read(config);
@@ -122,6 +122,7 @@ export class Settings {
       changedAt,
       applies,
       ...(ORIGIN_BOUND.includes(name) && { origins: allowedOrigins(env, name, config.consoleOrigins) }),
+      ...(leftOut && { leftOut }),
     };
   }
 
@@ -309,21 +310,10 @@ export class Settings {
     const { head, lastHeadId } = core.snapshot();
     const known = head.id ?? lastHeadId;
     if (headId !== null && headId === known) return;
-    const open: BatchRow[] = [];
-    let before: number | undefined;
-    do {
-      const page = core.history.batches({ state: 'open', limit: 200, ...(before !== undefined && { before }) });
-      open.push(...page.items.filter((batch) => HEAD_BOUND.has(batch.kind)));
-      before = page.next ?? undefined;
-    } while (before !== undefined);
-    if (open.length) {
-      throw new HttpError(
-        409,
-        'BATCHES_OPEN',
-        'This is another head, and batches of the present one are not finished.',
-        {},
-        { batches: open },
-      );
+    const { batches, orders } = core.blockingHeadChange();
+    if (batches.length || orders.length) {
+      const message = 'This is another head, and batches or orders of the present one are not finished.';
+      throw new HttpError(409, 'BATCHES_OPEN', message, {}, { batches, orders });
     }
   }
 }

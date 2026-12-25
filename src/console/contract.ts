@@ -118,6 +118,21 @@ export interface Setting {
   applies: 'live' | 'restart' | 'never';
   /** For an address the console may only point at some origins: those. */
   origins?: string[];
+  /**
+   * A saved value is there and not in use, left out by the start or by SETTINGS_FROM_ENV.
+   * Saving null removes it.
+   */
+  leftOut?: boolean;
+}
+
+/** A player's order that no batch holds yet, and why another head is refused. */
+export interface OpenOrder {
+  txId: string;
+  kind: 'deposit' | 'withdrawal';
+  status: string;
+  amount: string;
+  address: string;
+  createdAt: number;
 }
 
 export interface Change {

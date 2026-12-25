@@ -1,6 +1,6 @@
 // The calls to /admin/api. A service that cannot be reached is told apart from one that refuses.
 
-import type { BatchRow, Checks } from './types.ts';
+import type { BatchRow, Checks, OpenOrder } from './types.ts';
 
 export interface ErrorBody {
   code: string;
@@ -8,6 +8,7 @@ export interface ErrorBody {
   retryAfterSeconds?: number;
   fields?: Record<string, string>;
   batches?: BatchRow[];
+  orders?: OpenOrder[];
   checks?: Checks;
 }
 

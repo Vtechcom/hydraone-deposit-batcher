@@ -7,8 +7,8 @@ import { say } from '../codes.ts';
 import { h, type Child } from '../dom.ts';
 import { ada, adaField, duration, durationField, time } from '../format.ts';
 import { label, t } from '../i18n.ts';
-import { badge, batchTable, empty, section, table } from '../parts.ts';
-import type { BatchRow, Change, Changes, Checks, Page, Setting, SettingGroup } from '../types.ts';
+import { badge, batchTable, empty, orderTable, section, table } from '../parts.ts';
+import type { BatchRow, Change, Changes, Checks, OpenOrder, Page, Setting, SettingGroup } from '../types.ts';
 import { bestUnit, mergeNewest, parseAda, parseDuration, type Unit } from '../units.ts';
 
 interface Draft {
@@ -23,7 +23,7 @@ interface GroupState {
   testing?: boolean;
   /** How the last save takes effect. */
   saved?: 'live' | 'restart';
-  problem?: { text: string; batches?: BatchRow[]; checks?: Checks };
+  problem?: { text: string; batches?: BatchRow[]; orders?: OpenOrder[]; checks?: Checks };
 }
 
 let data: { groups: SettingGroup[]; ignoresStored: boolean } | null = null;
@@ -49,6 +49,9 @@ function shown(setting: Pick<Setting, 'type'>, value: string | null): string {
 const unitOf = (setting: Setting, draft: Draft | 'reset' | undefined): Unit =>
   draft && draft !== 'reset' ? draft.unit : bestUnit(Number(setting.value ?? 0));
 
+/** A saved value, in use or not: saving null removes it. */
+const removable = (setting: Setting): boolean => setting.source === 'stored' || setting.leftOut === true;
+
 /** An address the service shows without what it may carry: it cannot be sent back as it reads. */
 const masked = (setting: Setting): boolean => setting.type === 'url' && (setting.value?.includes('***') ?? false);
 
@@ -65,7 +68,7 @@ type Pending = { value: string | null } | { problem: string } | null;
 function pending(setting: Setting): Pending {
   const draft = drafts.get(setting.name);
   if (!draft) return null;
-  if (draft === 'reset') return setting.source === 'stored' ? { value: null } : null;
+  if (draft === 'reset') return removable(setting) ? { value: null } : null;
   if (draft.text === null) return null;
   if (setting.type === 'secret') return draft.text === '' ? null : { value: draft.text };
   if (setting.type === 'url' || setting.type === 'text') {
@@ -147,9 +150,11 @@ function row(group: SettingGroup, setting: Setting): HTMLElement {
   const id = `f-${setting.name}`;
   const typed = draft && draft !== 'reset' ? draft.text : null;
   const allowed = setting.origins;
+  const notUsed = setting.leftOut ? `${t('st.leftOut')} ` : '';
   const help = secret
-    ? t('st.secretHint')
+    ? notUsed + t('st.secretHint')
     : [
+        notUsed.trim(),
         masked(setting) ? t('st.maskedHint') : (range(setting) ?? ''),
         allowed === undefined ? '' : allowed.length ? t('st.origins', { origins: allowed.join(', ') }) : t('st.noOrigins'),
       ]
@@ -214,7 +219,7 @@ function row(group: SettingGroup, setting: Setting): HTMLElement {
                   (['s', 'min', 'h'] as const).map((u) => h('option', { value: u }, t(`unit.${u}`))),
                 )
               : null,
-            setting.source === 'stored'
+            removable(setting)
               ? h('button', { type: 'button', class: 'quiet', on: { click: () => edit(group, setting.name, 'reset') } }, t('st.reset'))
               : null,
           ),
@@ -251,7 +256,7 @@ function failed(group: SettingGroup, error: unknown): void {
     for (const [name, message] of Object.entries(error.body.fields ?? {})) serverErrors.set(name, message);
     state.problem = { text: `${t('st.invalid')} ${error.body.fields ? '' : error.message}` };
   } else if (error.body.code === 'BATCHES_OPEN') {
-    state.problem = { text: t('st.batchesOpen'), batches: error.body.batches ?? [] };
+    state.problem = { text: t('st.batchesOpen'), batches: error.body.batches ?? [], orders: error.body.orders ?? [] };
   } else if (error.body.code === 'CANNOT_CONNECT') {
     state.tested = undefined;
     state.problem = { text: t('st.cannotConnect'), checks: error.body.checks };
@@ -392,6 +397,7 @@ function editableGroup(group: SettingGroup): HTMLElement {
       state.problem ? h('p', { key: 'problem', class: 'error' }, state.problem.text) : null,
       state.problem?.checks ? checkList(state.problem.checks) : null,
       state.problem?.batches?.length ? h('div', { key: 'batches' }, batchTable(t('ov.openBatches'), state.problem.batches)) : null,
+      state.problem?.orders?.length ? h('div', { key: 'orders' }, orderTable(t('st.openOrders'), state.problem.orders)) : null,
     ),
   );
 }

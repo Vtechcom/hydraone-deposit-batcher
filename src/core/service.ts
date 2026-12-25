@@ -3,6 +3,7 @@
 import type { PublicKey, Vkeywitness } from '@emurgo/cardano-serialization-lib-nodejs';
 import { randomUUID } from 'node:crypto';
 
+import type { BatchRow, OpenOrder } from '../console/contract.ts';
 import {
   BatcherError,
   type BatcherInfo,
@@ -193,6 +194,36 @@ export class Service implements ConsoleCore {
     return done;
   }
 
+  blockingHeadChange(): { batches: BatchRow[]; orders: OpenOrder[] } {
+    const { store, settings, now } = this.engine;
+    const dayAgo = now() - WINDOW_MS;
+    const batches = store
+      .openJobs('deposit', 'withdraw-head', 'withdraw-l1')
+      // One whose payout was not found never closes by itself: after a day it no longer holds.
+      .filter((job) => !(job.data.unproven && (job.sentAt ?? job.createdAt) < dayAgo))
+      .flatMap((job) => {
+        const batch = this.history.batchByTx(job.txId);
+        if (!batch) return [];
+        const { events: _, transfers: __, ...row } = batch;
+        return [row];
+      });
+    const fee = settings.depositFee;
+    const orders = store
+      .transfersByStatus('submitted', 'waiting')
+      // Built here, seen in the head, or one a batch would take. Anybody can write an order by
+      // hand that no batch takes, and such a one holds nothing.
+      .filter((t) => t.unsignedCbor !== null || (t.kind === 'withdrawal' ? t.headSeen : t.fee >= fee && t.fee <= 2n * fee))
+      .map(({ txId, kind, status, amount, address, createdAt }) => ({
+        txId,
+        kind,
+        status,
+        amount: String(amount),
+        address,
+        createdAt,
+      }));
+    return { batches, orders };
+  }
+
   halt(): void {
     this.#running = false;
     this.engine.stopping = true;
@@ -314,7 +345,8 @@ export class Service implements ConsoleCore {
   // ---- what the API asks -----------------------------------------------------------------
 
   #requireActive(): void {
-    if (!this.#active) throw unavailable('This batcher is standing by. Try again shortly.');
+    // Also while a restart is on its way: what is built or sent now may be for the settings before.
+    if (!this.#active || this.engine.stopping) throw unavailable('This batcher is standing by. Try again shortly.');
   }
 
   /** Turns a provider or node that does not answer into an answer for the player. */
@@ -622,6 +654,10 @@ export class Service implements ConsoleCore {
       if (transfer.status === 'expired') throw new BatcherError('TX_REJECTED', 'This transaction expired. Start again.');
       // Sent before: the same answer again.
       if (transfer.status !== 'created') return result;
+      // An order for a head that is no longer this one would be money no batch takes.
+      if (transfer.kind === 'deposit' && headOfOrder(transfer.unsignedCbor) !== this.#headId()) {
+        throw new BatcherError('TX_REJECTED', 'The head has changed since this transaction was built. Start again.');
+      }
       const signed = witnessed(transfer.unsignedCbor, request, transfer.owner);
       store.setStatus(transfer.ref, 'submitted', { signedCbor: signed });
       await this.#deliver(signed, transfer.kind === 'withdrawal', () =>
@@ -729,6 +765,12 @@ export class Service implements ConsoleCore {
   async markEventFailed(id: number, retryAt: number | null): Promise<void> {
     this.engine.store.eventFailed(id, retryAt);
   }
+}
+
+/** The head the deposit order of a transaction built here names. */
+function headOfOrder(cbor: string): string | null {
+  const order = readOrder(C.Transaction.from_hex(cbor).body().outputs().get(0).plutus_data()?.to_hex());
+  return order?.kind === 'deposit' ? order.headId : null;
 }
 
 /**

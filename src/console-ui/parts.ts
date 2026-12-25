@@ -5,7 +5,7 @@ import { say } from './codes.ts';
 import { h, type Child } from './dom.ts';
 import { ada, duration, short, time } from './format.ts';
 import { label, t } from './i18n.ts';
-import type { BatchRow, Cycle, CycleRow, Step, Text } from './types.ts';
+import type { BatchRow, Cycle, CycleRow, Step, Text, OpenOrder } from './types.ts';
 
 export type Tone = 'ok' | 'warn' | 'bad' | 'run' | 'quiet';
 
@@ -90,6 +90,30 @@ export function batchTable(caption: string, batches: BatchRow[]): HTMLElement {
         ada(batch.amount),
         time(batch.createdAt),
         txLink(batch.txId),
+      ],
+    })),
+  );
+}
+
+/** Orders no batch holds yet. */
+export function orderTable(caption: string, orders: OpenOrder[]): HTMLElement {
+  return table(
+    caption,
+    [
+      { title: t('bt.kind') },
+      { title: t('bt.state') },
+      { title: t('bt.amount'), num: true },
+      { title: t('bt.created') },
+      { title: t('bt.tx') },
+    ],
+    orders.map((order) => ({
+      key: order.txId,
+      cells: [
+        label('order', order.kind),
+        label('transfer', order.status),
+        ada(order.amount),
+        time(order.createdAt),
+        h('span', { class: 'mono' }, short(order.txId)),
       ],
     })),
   );

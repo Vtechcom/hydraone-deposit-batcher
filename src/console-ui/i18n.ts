@@ -254,7 +254,14 @@ const STRINGS = {
   'st.err.range': ['Outside what is allowed.', 'Nằm ngoài khoảng cho phép.'],
   'st.fixFirst': ['Correct the marked fields first.', 'Hãy sửa các ô đang báo lỗi trước.'],
   'st.invalid': ['Not saved. Correct the marked fields.', 'Chưa lưu. Hãy sửa các ô đang báo lỗi.'],
-  'st.batchesOpen': ['Not saved: the head cannot change while these batches are open.', 'Chưa lưu: chưa đổi được head khi các lô sau còn đang chạy.'],
+  'st.batchesOpen': [
+    'Not saved: the head cannot change while these batches or orders are not finished.',
+    'Chưa lưu: chưa đổi được head khi các lô hoặc lệnh sau chưa xong.',
+  ],
+  'st.openOrders': ['Orders not yet in a batch', 'Lệnh chưa vào lô'],
+  'st.leftOut': ['A saved value is left out and not in use.', 'Có giá trị đã lưu đang bị bỏ qua, không được dùng.'],
+  'order.deposit': ['Deposit', 'Lệnh nạp'],
+  'order.withdrawal': ['Withdrawal', 'Lệnh rút'],
   'st.cannotConnect': ['Not saved: the connection failed.', 'Chưa lưu: không kết nối được.'],
   'st.saveUnknown': [
     'No answer came, so it is unknown whether this was saved. Check the history below before saving again.',
@@ -324,7 +331,7 @@ export const t = (key: Key, params: Record<string, string | number> = {}): strin
   fill(STRINGS[key][lang === 'vi' ? 1 : 0], params);
 
 /** For names that come from the service: its own word when the page has none. */
-export const label = (prefix: 'step' | 'kind' | 'state' | 'transfer' | 'head' | 'set', name: string): string => {
+export const label = (prefix: 'step' | 'kind' | 'state' | 'transfer' | 'head' | 'set' | 'order', name: string): string => {
   const key = `${prefix}.${name}`;
   return has(key) ? t(key) : name;
 };

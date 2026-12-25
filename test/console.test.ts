@@ -329,6 +329,43 @@ describe('another head', () => {
   });
 });
 
+describe('orders of the present head', () => {
+  it('hold another head, and a deposit built for the old one is not sent', async () => {
+    world = new World();
+    await world.ready();
+    const page = await open(ENV, () => 'cd'.repeat(28));
+    const move = { HYDRA_NODE_URL: 'wss://node.example.com/other', HYDRA_NODE_TOKEN: 'other-token' };
+    const player = world.join(2);
+    const built = await world.service.buildDeposit({ address: player.wallet, amount: ada(5) });
+    // Signed and on its way, and in no block yet.
+    const sent = await world.deposit(world.join(3));
+    const listed = await page.settings.save(move).catch((error: HttpError) => error.details['orders']);
+    expect(listed).toMatchObject([{ txId: sent, kind: 'deposit', status: 'submitted' }]);
+
+    // The head is another one by the time the player signs.
+    const state = world.head.state.bind(world.head);
+    world.head.state = () => ({ ...state(), headId: 'cd'.repeat(28) });
+    const before = world.chain.submitted.length;
+    await expect(world.service.submit({ txId: built.txId, txCbor: player.sign(built.txCbor) })).rejects.toMatchObject({
+      code: 'TX_REJECTED',
+    });
+    expect(world.chain.submitted).toHaveLength(before);
+  });
+
+  it('do not include a withdrawal whose payout has not been found for a day', async () => {
+    world = new World();
+    await world.ready();
+    const who = world.join(1);
+    world.head.give(who.wallet, ada(50));
+    await world.withdraw(who, ada(40));
+    await world.run(1);
+    const [job] = world.jobs('withdraw-head');
+    expect(world.service.blockingHeadChange().batches).toMatchObject([{ txId: job!.txId }]);
+    world.store.saveJob({ ...job!, sentAt: world.chain.now - 25 * 60 * 60 * 1000, data: { ...job!.data, unproven: true } });
+    expect(world.service.blockingHeadChange().batches).toEqual([]);
+  });
+});
+
 describe('the record of the cycles', () => {
   it('never gets in the way of them, and says that it fails once', async () => {
     world = new World();

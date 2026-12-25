@@ -7,7 +7,7 @@
 // Lovelace is a bigint here and a decimal string in JSON. Times are milliseconds since
 // the Unix epoch. Hashes are lower case hex.
 
-import type { Batch, BatchKind, BatchRow, Cycle, CycleRow, Text } from './console/contract.ts';
+import type { Batch, BatchKind, BatchRow, Cycle, CycleRow, OpenOrder, Text } from './console/contract.ts';
 
 export type Lovelace = bigint;
 /** 64 hex characters. */
@@ -354,6 +354,8 @@ export interface CoreSnapshot {
 export interface ConsoleCore extends BatcherCore {
   readonly history: HistoryReader;
   snapshot(): CoreSnapshot;
+  /** What was made for the present head and is not finished: another head is refused over it. */
+  blockingHeadChange(): { batches: BatchRow[]; orders: OpenOrder[] };
   /** Runs `work` between two cycles, never during one, and has the next one start soon. */
   betweenCycles<T>(work: () => T): Promise<T>;
   /** No further cycle starts: the service is about to be restarted. */
