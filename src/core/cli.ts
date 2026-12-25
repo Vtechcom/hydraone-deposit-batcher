@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// `batcher fees collect`: run on the operator's machine, with the operator's key (spec §4.2).
+// The commands run by hand: `batcher keys`, which makes and reads the two keys, and `batcher fees
+// collect`, run on the operator's machine with the operator's key (spec §4.2).
 
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
 import { loadOperatorConfig } from '../config.ts';
@@ -9,7 +11,8 @@ import { createBlockfrost } from './chain/blockfrost.ts';
 import type { ChainApi } from './chain/api.ts';
 import { readOrder, type BatcherScript } from './contract.ts';
 import { loadSigner, type Signer } from './keys.ts';
-import { isSpendableFunds, msToSlot } from './ledger.ts';
+import { C, isSpendableFunds, msToSlot } from './ledger.ts';
+import { toHex } from './plutus.ts';
 import { loadContract } from './settings.ts';
 import { buildCollect } from './tx/collect.ts';
 
@@ -17,12 +20,47 @@ import { buildCollect } from './tx/collect.ts';
 const MAX_POTS = 20;
 const VALID_SLOTS = 300;
 
-const USAGE = `usage: batcher fees collect [--to <address>] [--yes]
+const USAGE = `usage: batcher keys new --out <file>
+       batcher keys show <file>
+       batcher fees collect [--to <address>] [--yes]
 
-Takes the collected deposit fees to the operator's wallet. Without --yes it only shows what
+keys new makes a payment key and writes it to <file> as a cardano-cli signing key, readable
+by you alone; it never writes over a file. Both keys commands print the key hash and the
+preprod address of a key, and never the key.
+
+fees collect takes the collected deposit fees to the operator's wallet. Without --yes it only shows what
 it would do. Environment: CARDANO_NETWORK=preprod, L1_API_URL, L1_API_KEY,
 OPERATOR_SIGNING_KEY or OPERATOR_SIGNING_KEY_FILE, BATCHER_BLUEPRINT and BATCHER_PARAMS
 (optional).`;
+
+/** The two things about a key that may be shown. */
+function describeKey(key: Signer, print: (line: string) => void): void {
+  print(`key hash: ${key.keyHash}`);
+  print(`address:  ${key.address}`);
+}
+
+export function newKey(path: string, print: (line: string) => void): void {
+  const key = C.PrivateKey.generate_ed25519();
+  const file = `${JSON.stringify(
+    { type: 'PaymentSigningKeyShelley_ed25519', description: 'Payment Signing Key', cborHex: `5820${toHex(key.as_bytes())}` },
+    null,
+    4,
+  )}\n`;
+  try {
+    // `wx` fails on anything already there, a link included.
+    writeFileSync(path, file, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    throw new Error(`${path} exists already: a key is never written over`, { cause: error });
+  }
+  // Exactly so, whatever the umask of the shell.
+  chmodSync(path, 0o600);
+  describeKey(loadSigner(file, path), print);
+}
+
+export function showKey(path: string, print: (line: string) => void): void {
+  describeKey(loadSigner(readFileSync(path, 'utf8'), path), print);
+}
 
 export async function collectFees(input: {
   chain: ChainApi;
@@ -68,8 +106,13 @@ async function main(argv: string[], env: Record<string, string | undefined>): Pr
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
-    options: { to: { type: 'string' }, yes: { type: 'boolean' } },
+    options: { to: { type: 'string' }, yes: { type: 'boolean' }, out: { type: 'string' } },
   });
+  const [group, command, file, ...rest] = positionals;
+  const print = (line: string) => console.log(line);
+  // Neither of the keys commands reads the environment: they talk to nothing.
+  if (group === 'keys' && command === 'new' && values.out && file === undefined) return newKey(values.out, print);
+  if (group === 'keys' && command === 'show' && file !== undefined && !rest.length) return showKey(file, print);
   if (positionals.join(' ') !== 'fees collect') {
     console.log(USAGE);
     process.exitCode = 1;
