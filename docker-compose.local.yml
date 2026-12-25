@@ -1,0 +1,11 @@
+# Without a proxy in front: publishes the service on this machine only, and trusts no forwarded
+# header, which any caller could write.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+
+services:
+  batcher:
+    ports:
+      - '127.0.0.1:${BATCHER_PORT:-3000}:3000'
+    environment:
+      TRUSTED_PROXY_HEADER: none

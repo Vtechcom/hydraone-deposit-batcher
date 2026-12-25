@@ -1,0 +1,44 @@
+{
+  "name": "hydraone-deposit-batcher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Moves players' ADA between Cardano and a Hydra head, many players at a time",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "batcher": "./dist/core/cli.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@11.5.0",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:docker": "DOCKER_TEST=1 vitest run test/deploy.test.ts",
+    "start": "node --disable-warning=ExperimentalWarning dist/main.js"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/express": "5.0.6",
+    "@types/node": "^24.19.5",
+    "eslint": "^10.17.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@emurgo/cardano-serialization-lib-nodejs": "17.0.0",
+    "@nestjs/common": "11.2.15",
+    "@nestjs/core": "11.2.15",
+    "@nestjs/platform-express": "11.2.15",
+    "@nestjs/swagger": "11.4.8",
+    "express": "5.2.1",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "scalus": "1.5.0",
+    "zod": "4.6.7"
+  }
+}

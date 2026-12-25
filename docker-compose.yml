@@ -1,0 +1,60 @@
+# For Coolify (build pack "Docker Compose") and for `docker compose up` anywhere.
+# No port is published: on Coolify the domain points at port 3000 of the service, through its
+# proxy. Without a proxy, add docker-compose.local.yml.
+#
+# Run one copy only. A second one cannot take the lease and does no batching.
+
+services:
+  batcher:
+    build: .
+    restart: unless-stopped
+    environment:
+      CARDANO_NETWORK: ${CARDANO_NETWORK:?}
+      HYDRA_NODE_URL: ${HYDRA_NODE_URL:?}
+      HYDRA_NODE_TOKEN: ${HYDRA_NODE_TOKEN:?}
+      L1_API_URL: ${L1_API_URL:?}
+      L1_API_KEY: ${L1_API_KEY:?}
+      BATCHER_SIGNING_KEY: ${BATCHER_SIGNING_KEY:?}
+      OPERATOR_KEY_HASH: ${OPERATOR_KEY_HASH:?}
+      DEPOSIT_FEE_LOVELACE: ${DEPOSIT_FEE_LOVELACE:?}
+      # Limits. Empty takes the default.
+      L1_REQUESTS_PER_SECOND: ${L1_REQUESTS_PER_SECOND:-}
+      MAX_DEPOSIT_LOVELACE: ${MAX_DEPOSIT_LOVELACE:-}
+      PAUSE_BELOW_LOVELACE: ${PAUSE_BELOW_LOVELACE:-}
+      WARN_BELOW_LOVELACE: ${WARN_BELOW_LOVELACE:-}
+      NODE_WALLET_PAUSE_BELOW_LOVELACE: ${NODE_WALLET_PAUSE_BELOW_LOVELACE:-}
+      NODE_WALLET_WARN_BELOW_LOVELACE: ${NODE_WALLET_WARN_BELOW_LOVELACE:-}
+      WITHDRAWALS_PER_DAY: ${WITHDRAWALS_PER_DAY:-}
+      HEAD_COLLATERAL_LOVELACE: ${HEAD_COLLATERAL_LOVELACE:-}
+      WITHDRAWAL_BATCHES_BURST: ${WITHDRAWAL_BATCHES_BURST:-}
+      WITHDRAWAL_BATCH_REFILL_SECONDS: ${WITHDRAWAL_BATCH_REFILL_SECONDS:-}
+      DEPOSIT_STALL_SECONDS: ${DEPOSIT_STALL_SECONDS:-}
+      DEPOSIT_WINDOW_SECONDS: ${DEPOSIT_WINDOW_SECONDS:-}
+      CONFIRMATION_BLOCKS: ${CONFIRMATION_BLOCKS:-}
+      SCRIPT_REFERENCE: ${SCRIPT_REFERENCE:-}
+      # Only for a batcher connected to HydraOne. Leave empty otherwise.
+      CONTROL_PLANE_KEY_ID: ${CONTROL_PLANE_KEY_ID:-}
+      CONTROL_PLANE_SECRET: ${CONTROL_PLANE_SECRET:-}
+      HYDRAONE_WEBHOOK_URL: ${HYDRAONE_WEBHOOK_URL:-}
+      HYDRAONE_WEBHOOK_KEY_ID: ${HYDRAONE_WEBHOOK_KEY_ID:-}
+      HYDRAONE_WEBHOOK_SECRET: ${HYDRAONE_WEBHOOK_SECRET:-}
+      # The proxy of Coolify appends the client's address to X-Forwarded-For.
+      TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-x-forwarded-for}
+      RATE_LIMIT_IP_PER_MINUTE: ${RATE_LIMIT_IP_PER_MINUTE:-}
+      RATE_LIMIT_ADDRESS_PER_MINUTE: ${RATE_LIMIT_ADDRESS_PER_MINUTE:-}
+      # Swagger at /docs: off in the image unless `true`.
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-}
+    expose:
+      - '3000'
+    volumes:
+      - batcher-data:/data
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:3000/healthz']
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 30s
+
+volumes:
+  batcher-data:

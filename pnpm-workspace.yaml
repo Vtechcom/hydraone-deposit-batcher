@@ -1,0 +1,4 @@
+# swagger-ui-dist pulls in a package whose only work is an install script that reports
+# installations to a third party. Nothing requires it at run time, so it is left out.
+overrides:
+  '@scarf/scarf': '-'
