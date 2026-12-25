@@ -4,6 +4,7 @@
 import type { Check } from '../console/contract.ts';
 import { createBlockfrost } from '../core/chain/blockfrost.ts';
 import { createHeadClient } from '../core/head/client.ts';
+import { msToSlot } from '../core/ledger.ts';
 import { text } from '../core/record.ts';
 
 export type HeadCheck = Check & { headId: string | null };
@@ -14,6 +15,8 @@ export interface Checks {
 }
 
 const WAIT_MS = 8000;
+/** How far the latest block of a preprod API may be from the clock, in slots of a second. */
+const TIP_SLOTS = 600;
 const POLL_MS = 100;
 
 async function head(url: string, token: string): Promise<HeadCheck> {
@@ -45,7 +48,11 @@ async function l1(url: string, key: string): Promise<Check> {
   const chain = createBlockfrost({ url, key, requestsPerSecond: 10, attempts: 2, timeoutMs: WAIT_MS });
   try {
     await chain.params();
-    await chain.tip();
+    // Another network answers these two as well; its slots are far from preprod's.
+    const off = msToSlot(Date.now()) - (await chain.tip()).slot;
+    if (Math.abs(off) > TIP_SLOTS) {
+      throw new Error(`its latest block is ${off} seconds from preprod's clock: another network, or far behind`);
+    }
     return { ok: true, text: text('l1-ok', 'The L1 API answers.') };
   } catch (error) {
     const reason = (error as Error).message.slice(0, 200);
