@@ -131,6 +131,26 @@ describe('3: a withdrawal is done only with its payout on L1', () => {
   });
 });
 
+describe('the node\'s word that it paid', () => {
+  it('is enough at once, and one decrement proves one batch only', async () => {
+    world = new World();
+    await world.ready();
+    const who = inHead(1);
+    const first = await world.withdraw(who, ada(4));
+    await world.run(1);
+    world.head.finalizeDecommit();
+    await world.service.pass();
+    expect(await world.status(first)).toBe('done');
+    // The same amount to the same wallet again: the first decrement says nothing about it.
+    const again = await world.withdraw(who, ada(4));
+    await world.run(14, 60);
+    expect(await world.status(again)).toBe('batched');
+    world.head.finalizeDecommit();
+    await world.service.pass();
+    expect(await world.status(again)).toBe('done');
+  });
+});
+
 describe('4: orders nobody can batch', () => {
   it('use up nobody\'s withdrawals', async () => {
     world = new World();

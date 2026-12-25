@@ -4,7 +4,7 @@
 import type { OperatorWarning } from '../../ports.ts';
 import { ChainUnavailable, SubmitRejected, type ChainApi, type TxOnChain } from '../chain/api.ts';
 import type { BatcherScript } from '../contract.ts';
-import type { HeadApi, HeadState } from '../head/api.ts';
+import type { HeadApi, HeadState, PaidOutput } from '../head/api.ts';
 import type { Signer } from '../keys.ts';
 import { ScriptFailed } from '../evaluate.ts';
 import { C, isSpendableFunds, msToSlot, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
@@ -43,8 +43,8 @@ export interface HeadEvents {
   /** When the node first said each deposit is active. */
   activated: Map<string, number>;
   expired: Set<string>;
-  /** Transactions in the head whose payouts the node says are on L1. */
-  decommitted: Set<string>;
+  /** What the node said each decrement paid on L1, and when. */
+  decommitted: { at: number; outputs: PaidOutput[] }[];
   /** Refusals by transaction id. */
   refused: Map<string, string>;
 }

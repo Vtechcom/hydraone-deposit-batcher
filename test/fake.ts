@@ -345,7 +345,6 @@ export class FakeHead implements HeadApi {
   readonly snapshot = new Map<string, Utxo>();
   readonly pending = new Map<string, { commits: Commit[]; deadline: number; activated: boolean }>();
   decommitting: Utxo[] | null = null;
-  #decommitTx = '';
   readonly decommits: string[] = [];
   listener: (event: HeadEvent) => void = () => {};
   readonly chain: FakeChain;
@@ -401,8 +400,10 @@ export class FakeHead implements HeadApi {
     this.decommitting = null;
     const fuel = this.chain.unspent(nodeKey.address)[0]!;
     const change = { address: nodeKey.address, lovelace: fuel.lovelace - 500_000n, hasAssets: false };
-    this.chain.force([refOf(fuel)], [...outputs, change]);
-    if (!silently) this.listener({ tag: 'DecommitFinalized', txIds: [this.#decommitTx] });
+    const l1 = this.chain.force([refOf(fuel)], [...outputs, change]);
+    // As hydra-node 2.5.0 does: the outputs carry the id of the decrement on L1.
+    const paid = outputs.map((o) => ({ txId: l1, address: o.address, lovelace: o.lovelace }));
+    if (!silently) this.listener({ tag: 'DecommitFinalized', outputs: paid });
   }
 
   close(): void {
@@ -475,7 +476,6 @@ export class FakeHead implements HeadApi {
       return refuse(`DecommitTxInvalid ${(error as Error).message}`);
     }
     this.decommits.push(tx.txId);
-    this.#decommitTx = tx.txId;
     tx.inputs.forEach((ref) => this.snapshot.delete(ref));
     this.decommitting = tx.outputs;
     return { ok: true as const };

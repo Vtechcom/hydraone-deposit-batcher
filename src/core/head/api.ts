@@ -15,12 +15,21 @@ export interface HeadState {
   nodeKeyHash: string | null;
 }
 
+export interface PaidOutput {
+  txId: string;
+  address: string;
+  lovelace: bigint;
+}
+
 export type HeadEvent =
   | { tag: 'DepositActivated'; depositTxId: string }
   | { tag: 'DepositExpired'; depositTxId: string }
   | { tag: 'CommitFinalized'; depositTxId: string }
-  /** `txIds`: the transactions in the head whose outputs the node says are now on L1. */
-  | { tag: 'DecommitFinalized'; txIds: string[] }
+  /**
+   * `outputs`: what the node says is now on L1. Their `txId` is that of the decrement on
+   * L1, not of the transaction in the head (seen on preprod).
+   */
+  | { tag: 'DecommitFinalized'; outputs: PaidOutput[] }
   | { tag: 'DecommitInvalid'; txId: string; reason: string }
   /** Anything else that may change what there is to do. */
   | { tag: 'Changed' };

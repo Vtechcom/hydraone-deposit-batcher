@@ -95,7 +95,8 @@ async function decommit(engine: Engine, job: Job): Promise<void> {
   const answer = await engine.head.decommit(job.cbor);
   // Another process may have taken over while this one waited.
   if (!holdsLease(engine)) return;
-  engine.log('info', 'decommit', { txId: job.txId, ok: answer.ok ? 1 : 0 });
+  // The node holds the request until the money is on L1, so no answer yet is the rule.
+  engine.log('info', 'decommit', { txId: job.txId, answer: answer.ok ? 'ok' : answer.reason.slice(0, 80) });
   if (answer.ok) job.data.accepted = true;
   engine.store.saveJob(job);
 }
@@ -103,9 +104,35 @@ async function decommit(engine: Engine, job: Job): Promise<void> {
 /** Past its upper bound, with a margin: the head can no longer apply it, nor anybody replay it. */
 const lapsed = (world: World, job: Job): boolean => world.tipSlot > job.validTo! + EXPIRY_MARGIN_SLOTS;
 
+/** Every order is paid by an output of its own, to its recipient and for its amount. */
+function covers(outputs: readonly { address: string; lovelace: bigint }[], orders: readonly JobOrder[]): boolean {
+  const left = [...outputs];
+  return orders.every((o) => {
+    const i = left.findIndex((x) => x.address === o.recipient && x.lovelace === BigInt(o.amount));
+    if (i >= 0) left.splice(i, 1);
+    return i >= 0;
+  });
+}
+
+/** One payout on L1 proves one batch: two batches may pay the same players the same. */
+const usedBy = (engine: Engine, l1TxId: string): string | null => engine.store.meta(`paid:${l1TxId}`);
+
+/** The node's own word: a decrement, told after the batch was sent, that pays its orders. */
+function paidByEvent(engine: Engine, job: Job): boolean {
+  const orders = job.data.orders ?? [];
+  const event = engine.events.decommitted.find((e) => {
+    const l1 = e.outputs[0]?.txId;
+    return (
+      job.sentAt !== null && e.at >= job.sentAt && l1 !== undefined && !usedBy(engine, l1) && covers(e.outputs, orders)
+    );
+  });
+  if (event) engine.store.setMeta(`paid:${event.outputs[0]!.txId}`, job.txId);
+  return event !== undefined;
+}
+
 /**
- * The payout on L1: a transaction the node's wallet paid for, made after the batch was
- * built, that pays every order of it.
+ * The payout found on L1: a transaction the node's wallet paid for, made after the batch
+ * was built, that pays every order of it.
  */
 async function paidOnChain(engine: Engine, world: World, job: Job): Promise<boolean> {
   const key = world.head.nodeKeyHash;
@@ -116,15 +143,14 @@ async function paidOnChain(engine: Engine, world: World, job: Job): Promise<bool
     const at = await engine.chain.inclusion(txId);
     if (!at) continue;
     if (at.time < job.createdAt - 10_000) break;
+    const used = usedBy(engine, txId);
+    if (used && used !== job.txId) continue;
     const tx = await engine.chain.transaction(txId);
     if (!tx?.inputs.some((i) => i.address === node)) continue;
-    const outputs = [...tx.outputs];
-    const every = orders.every((o) => {
-      const i = outputs.findIndex((x) => x.address === o.recipient && x.lovelace === BigInt(o.amount));
-      if (i >= 0) outputs.splice(i, 1);
-      return i >= 0;
-    });
-    if (every) return true;
+    if (covers(tx.outputs, orders)) {
+      engine.store.setMeta(`paid:${txId}`, job.txId);
+      return true;
+    }
   }
   return false;
 }
@@ -135,7 +161,7 @@ async function paidOnChain(engine: Engine, world: World, job: Job): Promise<bool
  * owner can take it back.
  */
 async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Promise<void> {
-  if (engine.events.decommitted.delete(job.txId)) return paidOut(engine, job);
+  if (paidByEvent(engine, job)) return paidOut(engine, job);
   if (world.head.status === 'Unreachable') return;
   const open = world.head.status === 'Open';
   if (open && !world.snapshot) return;

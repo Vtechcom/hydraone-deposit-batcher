@@ -28,7 +28,7 @@ interface NodeMessage {
   depositTxId?: string;
   decommitTx?: { cborHex?: string; txId?: string };
   decommitInvalidReason?: { tag?: string };
-  distributedUTxO?: Record<string, unknown>;
+  distributedUTxO?: Record<string, { address?: string; value?: { lovelace?: number | string } }>;
 }
 
 const DECOMMIT_WAIT_MS = 5000;
@@ -162,7 +162,12 @@ export function createHeadClient(options: HeadOptions): HeadApi {
     ) {
       listener({ tag, depositTxId: message.depositTxId });
     } else if (tag === 'DecommitFinalized') {
-      listener({ tag, txIds: [...new Set(Object.keys(message.distributedUTxO ?? {}).map((ref) => ref.slice(0, 64)))] });
+      const outputs = Object.entries(message.distributedUTxO ?? {}).map(([ref, o]) => ({
+        txId: ref.slice(0, 64),
+        address: String(o.address),
+        lovelace: BigInt(o.value?.lovelace ?? 0),
+      }));
+      listener({ tag, outputs });
     } else if (tag === 'DecommitInvalid') {
       const tx = message.decommitTx;
       const txId = tx?.txId ?? (tx?.cborHex ? txIdOf(tx.cborHex) : '');

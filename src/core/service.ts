@@ -117,7 +117,7 @@ export class Service implements BatcherCore {
         finalized: new Set(),
         activated: new Map(),
         expired: new Set(),
-        decommitted: new Set(),
+        decommitted: [],
         refused: new Map(),
       },
       broken: new Map(),
@@ -218,7 +218,10 @@ export class Service implements BatcherCore {
     }
     else if (event.tag === 'DepositExpired') events.expired.add(event.depositTxId);
     else if (event.tag === 'CommitFinalized') events.finalized.add(event.depositTxId);
-    else if (event.tag === 'DecommitFinalized') event.txIds.forEach((id) => events.decommitted.add(id));
+    else if (event.tag === 'DecommitFinalized') {
+      // Only a batch under way reads these; older ones are of no use.
+      events.decommitted = [...events.decommitted.slice(-20), { at: this.engine.now(), outputs: event.outputs }];
+    }
     else if (event.tag === 'DecommitInvalid') events.refused.set(event.txId, event.reason);
     this.#wakeUp();
   }

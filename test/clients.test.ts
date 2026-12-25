@@ -136,11 +136,19 @@ describe('the node', () => {
     node.send({ tag: 'PostTxOnChainFailed', postTxError: {} });
     node.send({ tag: 'SnapshotConfirmed', snapshot: {} });
     node.send({ tag: 'CommitFinalized', depositTxId: 'ee' });
+    node.send({
+      tag: 'DecommitFinalized',
+      distributedUTxO: { [`${'ab'.repeat(32)}#1`]: { address: 'addr_test1x', value: { lovelace: 2_000_000 } } },
+    });
     node.send({ tag: 'DecommitInvalid', decommitTx: { txId: 'ff' }, decommitInvalidReason: { tag: 'DepositInFlight' } });
     await until(() => events.some((e) => e.tag === 'DecommitInvalid'));
     expect(head.state().synced).toBe(true);
     // Neither the node's repeated increment nor a game's transactions wake the loop.
-    expect(events.map((e) => e.tag)).toEqual(['Changed', 'Changed', 'CommitFinalized', 'DecommitInvalid']);
+    expect(events.map((e) => e.tag)).toEqual(['Changed', 'Changed', 'CommitFinalized', 'DecommitFinalized', 'DecommitInvalid']);
+    expect(events[3]).toEqual({
+      tag: 'DecommitFinalized',
+      outputs: [{ txId: 'ab'.repeat(32), address: 'addr_test1x', lovelace: 2_000_000n }],
+    });
     expect(events.at(-1)).toMatchObject({ txId: 'ff', reason: 'DepositInFlight' });
 
     node.sockets[0]!.destroy();
