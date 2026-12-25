@@ -50,6 +50,8 @@ export function discover(engine: Engine, world: World): void {
   for (const utxo of world.script) {
     const order = readOrder(utxo.datum);
     if (!order || order.kind === 'fees' || order.batcher !== engine.batcher.keyHash) continue;
+    // The batcher's own collateral is nobody's transfer: no history, no figures, no event.
+    if (order.kind === 'deposit' && order.owner === engine.batcher.keyHash) continue;
     // Left alone: its owner can take it back, and nothing here counts it.
     if (!takeable(utxo, order)) continue;
     const known = engine.store.transferByRef(refOf(utxo));

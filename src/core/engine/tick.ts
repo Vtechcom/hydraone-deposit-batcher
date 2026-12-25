@@ -7,6 +7,7 @@ import { HeadUnavailable } from '../head/api.ts';
 import { msToSlot, parseRef, type ProtocolParams, type Utxo } from '../ledger.ts';
 import { readOrder } from '../contract.ts';
 import { buildReferenceScript } from '../tx/batch.ts';
+import { keepCollateral, NONE as NO_COLLATERAL } from './collateral.ts';
 import {
   busyOnL1,
   close,
@@ -224,7 +225,11 @@ function survey(engine: Engine, world: World): void {
   );
   if (world.snapshot) {
     const held = world.snapshot.some((u) => u.address === engine.batcher.address && !u.hasAssets && !u.datum);
-    warn(engine, 'head-collateral', held ? null : 'the batcher has no ADA in the head to put up as collateral');
+    // With a collateral to keep, the step that keeps it may have said more: left as it is.
+    if (held) warn(engine, 'head-collateral', null);
+    else if (!settings.headCollateral || !engine.warnings.has('head-collateral')) {
+      warn(engine, 'head-collateral', NO_COLLATERAL);
+    }
   }
 }
 
@@ -285,6 +290,8 @@ export async function tick(engine: Engine): Promise<Seen | null> {
       const found = reference as Utxo | null;
       if (found) {
         await attempt(engine, 'withdraw-l1', () => startL1Withdrawal(engine, world, found));
+        // Before the batch: what it places is for one of the next.
+        await attempt(engine, 'collateral', () => keepCollateral(engine, world, found));
         await attempt(engine, 'deposit', () => startDepositBatch(engine, world, found));
       }
     }

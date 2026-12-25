@@ -25,6 +25,8 @@ export interface EngineSettings {
   nodeWalletPauseBelow: bigint;
   nodeWalletWarnBelow: bigint;
   withdrawalsPerDay: number;
+  /** What the service puts into the head as its own collateral; 0 leaves that to the operator. */
+  headCollateral: bigint;
   /** Decommits the head may make at once, and how long until it may make one more. */
   withdrawalBurst: number;
   withdrawalRefillMs: number;
@@ -201,7 +203,11 @@ export function feeWallet(engine: Engine, world: World): FeeWallet {
 /** Fees that may still have to go back to players, as the outputs that would pay them. */
 export function reservedLovelace(engine: Engine, params: ProtocolParams): bigint {
   const owed = [
-    ...engine.store.openJobs('deposit').flatMap((job) => job.data.orders ?? []),
+    // The batcher's own order is owed to nobody else.
+    ...engine.store
+      .openJobs('deposit')
+      .flatMap((job) => job.data.orders ?? [])
+      .filter((o) => o.owner !== engine.batcher.keyHash),
     ...engine.store.debts().map((d) => ({ ref: d.ref, recipient: d.address, fee: String(d.fee) })),
   ];
   const refunds = owed.map((o) => ({ txHash: '00'.repeat(32), index: 0, address: o.recipient, fee: BigInt(o.fee) }));

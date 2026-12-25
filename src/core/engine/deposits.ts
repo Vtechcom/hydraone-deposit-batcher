@@ -100,11 +100,14 @@ function settleOrders(engine: Engine, job: Job, status: 'done' | 'returned' | 'b
   for (const order of job.data.orders ?? []) engine.store.setStatus(order.ref, status, { seen: true });
 }
 
+/** An order of the batcher's own, its collateral: no fee of it is owed to anybody else. */
+const ownOrder = (engine: Engine, order: { owner: string }): boolean => order.owner === engine.batcher.keyHash;
+
 /** The deposit went back to the wallets; fees not given back by that transaction are owed. */
 function returned(engine: Engine, job: Job, refunded: readonly string[]): void {
   engine.store.atomic(() => {
     for (const order of job.data.orders ?? []) {
-      if (BigInt(order.fee) > 0n && !refunded.includes(order.ref)) {
+      if (BigInt(order.fee) > 0n && !refunded.includes(order.ref) && !ownOrder(engine, order)) {
         engine.store.owe({ ref: order.ref, depositTxId: job.txId, address: order.recipient, fee: BigInt(order.fee) });
       }
     }
@@ -154,7 +157,9 @@ async function recover(engine: Engine, world: World, job: Job, deposit: Utxo, co
   const validFrom = msToSlot(job.data.deadline!) + 1;
   if (world.tipSlot <= validFrom) return;
   const orders = job.data.orders ?? [];
-  const refunds: FeeRefund[] = orders.map((o) => ({ ...parseRef(o.ref), address: o.recipient, fee: BigInt(o.fee) }));
+  const refunds: FeeRefund[] = orders
+    .filter((o) => !ownOrder(engine, o))
+    .map((o) => ({ ...parseRef(o.ref), address: o.recipient, fee: BigInt(o.fee) }));
   const validTo = world.tipSlot + RECOVERY_VALID_SLOTS;
   const wallet = feeWallet(engine, world);
   const script = await hydraScript(engine);
@@ -184,7 +189,7 @@ async function recover(engine: Engine, world: World, job: Job, deposit: Utxo, co
     kind: 'recover',
     cbor: engine.batcher.sign(tx.cbor),
     validTo,
-    data: { depositTxId: job.txId, refunded: given.length ? orders.filter((o) => BigInt(o.fee) > 0n).map((o) => o.ref) : [] },
+    data: { depositTxId: job.txId, refunded: given.length ? given.filter((g) => g.fee > 0n).map(refOf) : [] },
   });
   await send(engine, stored);
 }
@@ -408,6 +413,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
   // This batch's own fees may all have to be given back: they are counted before it is made.
   let free = spendable - RECOVERY_FLOOR;
   const orders = selected.filter((o) => {
+    if (ownOrder(engine, o.order)) return true;
     const owed = refundOutputs([{ txHash: o.utxo.txHash, index: o.utxo.index, address: o.order.recipient, fee: o.order.fee }], params);
     const cost = owed[0]?.lovelace ?? 0n;
     if (cost > free) return false;
@@ -462,7 +468,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     kind: 'deposit',
     cbor: engine.batcher.sign(built.tx.cbor),
     validTo,
-    data: { orders: built.tx.rows.map((r) => jobOrder(r, r.name)), deadline },
+    data: { orders: built.tx.rows.map((r) => jobOrder(r, r.name)), deadline, headId: head.headId },
   });
   await send(engine, job);
 }
@@ -530,7 +536,7 @@ export async function adoptBatch(engine: Engine, txId: string, { finished = fals
   }
   if (!orders.length) return;
   engine.store.atomic(() => {
-    for (const o of orders) {
+    for (const o of orders.filter((order) => !ownOrder(engine, order))) {
       engine.store.insertTransfer({
         ref: o.ref,
         txId: o.txId,
@@ -552,7 +558,7 @@ export async function adoptBatch(engine: Engine, txId: string, { finished = fals
       kind: 'deposit',
       cbor: '',
       validTo: null,
-      data: { orders: orders.map(({ txId: _, ...o }) => o), deadline: deposit.deadline },
+      data: { orders: orders.map(({ txId: _, ...o }) => o), deadline: deposit.deadline, headId: deposit.headId },
     });
     job.onChain = true;
     engine.store.saveJob(job);

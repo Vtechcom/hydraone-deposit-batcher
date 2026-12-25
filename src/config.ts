@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { loadSigner } from './core/keys.ts';
+import { MIN_DEPOSIT } from './core/select.ts';
 import { defaultPauseBelow, type CoreConfig } from './core/settings.ts';
 
 export interface Config {
@@ -26,6 +27,8 @@ export interface Config {
   nodeWalletWarnBelow: bigint;
   /** Withdrawals of one owner in 24 hours. */
   withdrawalsPerDay: number;
+  /** The batcher's own collateral, which the service puts into the head; 0 turns that off. */
+  headCollateral: bigint;
   /** Decommits the head may make at once, and how long until it may make one more. */
   withdrawalBatchesBurst: number;
   withdrawalBatchRefillSeconds: number;
@@ -243,6 +246,12 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     'txHash#index',
   );
 
+  // Less than the smallest deposit would be an order no batch takes.
+  const headCollateral = lovelace('HEAD_COLLATERAL_LOVELACE', 3_000_000n);
+  if (headCollateral !== 0n && headCollateral < MIN_DEPOSIT) {
+    problems.push(`HEAD_COLLATERAL_LOVELACE must be 0 or at least ${MIN_DEPOSIT}`);
+  }
+
   /** A group of settings is either absent or complete. */
   const group = <T>(names: string[], build: () => T): T | null =>
     names.some((name) => optional(name) ?? optional(`${name}_FILE`)) ? build() : null;
@@ -298,6 +307,7 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     nodeWalletPauseBelow: lovelace('NODE_WALLET_PAUSE_BELOW_LOVELACE', 10_000_000n),
     nodeWalletWarnBelow: lovelace('NODE_WALLET_WARN_BELOW_LOVELACE', 30_000_000n),
     withdrawalsPerDay: integer('WITHDRAWALS_PER_DAY', 10, 1, 100_000),
+    headCollateral,
     withdrawalBatchesBurst: integer('WITHDRAWAL_BATCHES_BURST', 6, 1, 1000),
     withdrawalBatchRefillSeconds: integer('WITHDRAWAL_BATCH_REFILL_SECONDS', 300, 1, 86_400),
     depositStallSeconds: integer('DEPOSIT_STALL_SECONDS', 600, 60, 86_400),
@@ -343,6 +353,7 @@ export function coreConfig(config: Config): CoreConfig {
     nodeWalletPauseBelow: config.nodeWalletPauseBelow,
     nodeWalletWarnBelow: config.nodeWalletWarnBelow,
     withdrawalsPerDay: config.withdrawalsPerDay,
+    headCollateral: config.headCollateral,
     withdrawalBurst: config.withdrawalBatchesBurst,
     withdrawalRefillMs: config.withdrawalBatchRefillSeconds * 1000,
     depositStallMs: config.depositStallSeconds * 1000,

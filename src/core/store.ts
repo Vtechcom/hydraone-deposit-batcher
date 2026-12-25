@@ -29,7 +29,15 @@ export interface TransferRow {
   validTo: number | null;
 }
 
-export type JobKind = 'deposit' | 'withdraw-head' | 'withdraw-l1' | 'recover' | 'fee-refund' | 'reference';
+export type JobKind =
+  | 'deposit'
+  | 'withdraw-head'
+  | 'withdraw-l1'
+  | 'recover'
+  | 'fee-refund'
+  | 'reference'
+  /** The order that puts the batcher's collateral into the head, or takes a dead one back. */
+  | 'collateral';
 
 export interface JobOrder {
   ref: string;
@@ -45,6 +53,8 @@ export interface JobData {
   orders?: JobOrder[];
   /** Deposit: POSIX ms. */
   deadline?: number;
+  /** Deposit: the head it was made for. */
+  headId?: string;
   /** Deposit: the node says it is active and takes it now. */
   activated?: boolean;
   /** Deposit: the head will no longer take it. */

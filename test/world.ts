@@ -19,6 +19,7 @@ export const settings: ServiceSettings = {
   nodeWalletPauseBelow: ada(10),
   nodeWalletWarnBelow: ada(30),
   withdrawalsPerDay: 10,
+  headCollateral: ada(3),
   withdrawalBurst: 6,
   withdrawalRefillMs: 300_000,
   depositStallMs: 600_000,

@@ -24,6 +24,7 @@ export interface CoreConfig {
   nodeWalletPauseBelow: bigint;
   nodeWalletWarnBelow: bigint;
   withdrawalsPerDay: number;
+  headCollateral: bigint;
   /** Decommits the head may make at once, and how long until it may make one more. */
   withdrawalBurst: number;
   withdrawalRefillMs: number;

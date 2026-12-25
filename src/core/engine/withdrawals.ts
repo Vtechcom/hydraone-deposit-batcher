@@ -280,11 +280,8 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
       (u) => u.address === engine.batcher.address && !u.hasAssets && u.datum === undefined && !unripe.has(refOf(u)),
     )
     .sort((a, b) => (a.lovelace < b.lovelace ? -1 : 1))[0];
-  if (!collateral) {
-    warn(engine, 'head-collateral', 'the batcher has no ADA in the head to put up as collateral; withdrawals wait');
-    return;
-  }
-  warn(engine, 'head-collateral', null);
+  // The status says so; collateral.ts puts it there.
+  if (!collateral) return;
 
   const params = world.headParams;
   const validTo = nowSlot(engine, world) + WITHDRAW_VALID_SLOTS;
