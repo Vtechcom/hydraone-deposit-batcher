@@ -29,6 +29,7 @@ import { headBusy, MAX_STALLED, stalledBatches } from './engine/deposits.ts';
 import { refundAddress } from './engine/players.ts';
 import { tick, type Seen } from './engine/tick.ts';
 import { HeadUnavailable, type HeadApi, type HeadEvent } from './head/api.ts';
+import { feeless, headCharges } from './head/fees.ts';
 import type { Signer } from './keys.ts';
 import { C, isSpendableFunds, minAda, msToSlot, parseRef, refOf, slotToMs, txIdOf, type Utxo } from './ledger.ts';
 import { BATCH_SIZE, MIN_DEPOSIT, MIN_WITHDRAWAL, REFUND_AFTER_MS, WINDOW_MS } from './select.ts';
@@ -68,6 +69,9 @@ const WITHDRAWAL_BEHIND_DEPOSIT_SECONDS = 150;
 
 const ada = (lovelace: bigint) => `${Number(lovelace) / 1e6} ADA`;
 const unavailable = (what: string) => new BatcherError('UNAVAILABLE', what);
+/** For a player, against a head that charges: nothing is built for them to sign. */
+const onHold = () =>
+  unavailable('This is on hold while the head is set up to charge fees. Your money stays where it is; try again later.');
 
 /**
  * The least that can be withdrawn: 1.6 ADA, or more if the ledger asks more for the order
@@ -105,7 +109,7 @@ export class Service implements BatcherCore {
     this.#idleInterval = deps.idleIntervalMs ?? 30_000;
     this.engine = {
       chain: deps.chain,
-      head: deps.head,
+      head: feeless(deps.head),
       store: deps.store,
       script: deps.script,
       batcher: deps.batcher,
@@ -223,6 +227,8 @@ export class Service implements BatcherCore {
       events.decommitted = [...events.decommitted.slice(-20), { at: this.engine.now(), outputs: event.outputs }];
     }
     else if (event.tag === 'DecommitInvalid') events.refused.set(event.txId, event.reason);
+    // The node may have been restarted with other parameters.
+    else this.engine.headParams = null;
     this.#wakeUp();
   }
 
@@ -252,6 +258,7 @@ export class Service implements BatcherCore {
       !head.synced ||
       depositTiming(this.engine.script, head, this.#settings.depositWindowMs) !== null ||
       this.engine.warnings.has('head-min-ada') ||
+      this.engine.warnings.has('head-fees') ||
       nodeWalletLow(this.engine) ||
       stalledBatches(this.engine).length >= MAX_STALLED ||
       this.engine.warnings.has('chain') ||
@@ -356,6 +363,8 @@ export class Service implements BatcherCore {
     const wallet = parseWalletAddress(request.address);
     this.#limit(wallet.paymentKeyHash);
     return this.#reach(async () => {
+      const params = await this.engine.head.params();
+      if (headCharges(params).length) throw onHold();
       const unripe = new Set(
         this.engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.head)),
       );
@@ -364,7 +373,6 @@ export class Service implements BatcherCore {
       );
       const balance = coins.reduce((s, u) => s + u.lovelace, 0n);
       const asked = request.amount === 'all' ? balance : request.amount;
-      const params = await this.engine.head.params();
       const smallest = smallestWithdrawal(params.coinsPerUtxoByte);
       if (asked < smallest) throw new BatcherError('AMOUNT_TOO_SMALL', `Withdraw at least ${ada(smallest)}.`);
       const validTo = msToSlot(this.#now()) + SIGN_SLOTS;
@@ -431,6 +439,7 @@ export class Service implements BatcherCore {
       );
       const validTo = tip.slot + SIGN_SLOTS;
       const params = inHead ? await this.engine.head.params() : await chain.params();
+      if (inHead && headCharges(params).length) throw onHold();
       const reference = inHead ? undefined : (this.#seen?.referenceScript ?? undefined);
       const tx = this.#funded(
         () =>

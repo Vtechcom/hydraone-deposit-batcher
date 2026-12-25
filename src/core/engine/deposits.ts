@@ -18,6 +18,7 @@ import {
   confirmed,
   depositTiming,
   depositWindow,
+  headIsFree,
   headMinAdaTooLow,
   nodeWalletLow,
   EXPIRY_MARGIN_SLOTS,
@@ -392,6 +393,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
   const timing = depositTiming(engine.script, head, engine.settings.depositWindowMs);
   warn(engine, 'deposit-timing', timing);
   if (timing || !world.snapshot || headMinAdaTooLow(world) || nodeWalletLow(engine)) return;
+  if (!headIsFree(world)) return;
   const spendable = spendableLovelace(world) - reservedLovelace(engine, params);
   if (spendable < engine.settings.pauseBelow) return;
 

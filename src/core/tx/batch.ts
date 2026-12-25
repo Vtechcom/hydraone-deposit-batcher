@@ -166,7 +166,7 @@ export function buildHeadWithdraw(input: {
     signatures: 1,
     validTo: input.validTo,
     params: input.params,
-    zeroFee: true,
+    inHead: true,
   });
 }
 

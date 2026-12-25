@@ -18,6 +18,7 @@ import {
   confirmed,
   EXPIRY_MARGIN_SLOTS,
   feeWallet,
+  headIsFree,
   holdsLease,
   inFlight,
   nowSlot,
@@ -182,7 +183,7 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
         // A refused one is out in the open until it lapses; only then are the orders free.
         if (lapsed(world, job)) return released(engine, job, present);
         const unanswered = !job.data.accepted && !job.data.refused;
-        if (unanswered && since >= RESEND_MS && !headBusy(engine, world.pendingDeposits ?? [])) {
+        if (unanswered && since >= RESEND_MS && headIsFree(world) && !headBusy(engine, world.pendingDeposits ?? [])) {
           await decommit(engine, job);
         }
         return;
@@ -249,7 +250,8 @@ const rules = (engine: Engine, world: World, excluded: Set<string>): WithdrawalR
 export async function startHeadWithdrawal(engine: Engine, world: World): Promise<void> {
   const { head, snapshot } = world;
   if (head.status !== 'Open' || !head.synced || !snapshot) return;
-  if (!world.pendingDeposits || !world.headParams) return;
+  // Against a head that charges the orders wait: no batch, and nothing of the budget spent.
+  if (!world.pendingDeposits || !world.headParams || !headIsFree(world)) return;
   if (engine.store.openJobs('withdraw-head').some((j) => !j.data.unproven)) return;
   if (headBusy(engine, world.pendingDeposits)) return;
   const waiting = withdrawOrders(snapshot.filter((u) => u.address === engine.script.address));
