@@ -107,6 +107,7 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `TRUSTED_PROXY_HEADER` | no | The header a proxy in front writes the client's address into; its last entry is used. `none` trusts nothing. The service trusts nothing unless told; `docker-compose.yml` sets `x-forwarded-for` for Coolify's proxy. With Cloudflare in front, see above. Never set it without a proxy that writes the header. |
 | `RATE_LIMIT_IP_PER_MINUTE` | no | Requests of one client address, 300. |
 | `RATE_LIMIT_ADDRESS_PER_MINUTE` | no | Deposits, and separately withdrawals, one client may have built for one wallet, 10. |
+| `SWAGGER_ENABLED` | no | `true` serves the API documentation at `/docs`, `false` does not. Unset: off with `NODE_ENV=production`, which the image sets, and on otherwise. |
 | `PORT`, `DATA_DIR` | no | 3000 and `./data` (`/data` in the image). |
 
 `fees collect` reads `CARDANO_NETWORK`, `L1_API_URL`, `L1_API_KEY`, `L1_REQUESTS_PER_SECOND`, `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` and `OPERATOR_SIGNING_KEY`, the operator's key itself, which the service never reads.
@@ -135,6 +136,8 @@ Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_F
 
 ## API
 
+Swagger at `/docs` (and `/docs-json`) describes the routes and their bodies when `SWAGGER_ENABLED` allows it.
+
 Lovelace is a string of digits in JSON, a time is ISO 8601. A deposit is at least 3 ADA, a withdrawal at least 1.6 ADA. Errors are `{ "error": { "code", "message" } }` with a message that can be shown to a player.
 
 | Endpoint | |
@@ -153,7 +156,7 @@ The admin API (`PUT /v1/admin/games/:slug`, `PUT /v1/admin/games`, `GET /v1/admi
 
 ## Development
 
-Node 24 and pnpm.
+Node 24 and pnpm. The HTTP side is NestJS 11 on Express; the core in `src/core` knows nothing of it and is given to the application behind the `BatcherCore` of `src/ports.ts`. No body parser of the framework runs: guards read the bytes, so that the admin signature covers what was sent.
 
 ```bash
 pnpm install

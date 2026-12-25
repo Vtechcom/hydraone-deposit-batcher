@@ -41,6 +41,8 @@ services:
       TRUSTED_PROXY_HEADER: ${TRUSTED_PROXY_HEADER:-x-forwarded-for}
       RATE_LIMIT_IP_PER_MINUTE: ${RATE_LIMIT_IP_PER_MINUTE:-}
       RATE_LIMIT_ADDRESS_PER_MINUTE: ${RATE_LIMIT_ADDRESS_PER_MINUTE:-}
+      # Swagger at /docs: off in the image unless `true`.
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-}
     expose:
       - '3000'
     volumes:
