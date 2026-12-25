@@ -44,6 +44,10 @@ services:
       RATE_LIMIT_ADDRESS_PER_MINUTE: ${RATE_LIMIT_ADDRESS_PER_MINUTE:-}
       # Swagger at /docs: off in the image unless `true`.
       SWAGGER_ENABLED: ${SWAGGER_ENABLED:-}
+      # The console at /admin: off without a password, of at least 16 characters.
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      # `true` leaves out every setting saved on the console.
+      SETTINGS_FROM_ENV: ${SETTINGS_FROM_ENV:-}
     expose:
       - '3000'
     volumes:

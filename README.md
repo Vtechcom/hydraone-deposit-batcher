@@ -83,6 +83,22 @@ Choose the build pack **Docker Compose**, not Dockerfile: Compose stops the old 
 
 The image builds on amd64 and arm64. Data is in the volume `batcher-data` at `/data`. If it is lost, what is waiting or on its way is read again from the chain, and the list of games comes again from the HydraOne portal. Past history is gone, a transfer that finished while the data was lost is not reported, and the daily limits start over.
 
+## The console
+
+A page at `https://<batcher>/admin` shows the head, the wallets, every cycle of the loop with what each step did or why it did nothing, and every batch with its milestones; and settings are changed there without a deploy. It is off until `ADMIN_PASSWORD` is set: without it everything under `/admin` answers 404.
+
+**Settings.** A value saved on the console comes before the environment variable, which comes before the default; each setting shows which is in use and can be put back to the environment. Limits and pace apply from the next cycle. The connection settings (the head, the L1 API, the portal's key and the webhook) are saved only if the head's node and the L1 API answer, and the service then restarts itself within the process; if it cannot start with them, the values before come back and a warning says so. The head cannot be changed while a deposit or withdrawal batch is open. A new fee applies to deposits built after it: an order a player already signed keeps the fee it was built with.
+
+Never changeable on the page: the batcher's key (only its address is shown), `OPERATOR_KEY_HASH`, `CARDANO_NETWORK`, `ADMIN_PASSWORD`, `TRUSTED_PROXY_HEADER`, `PORT`, `DATA_DIR`, the contract files. Whoever takes over the page can change limits and connections, and cannot take the key or send the fees elsewhere.
+
+**Secrets.** Tokens and keys are written and never shown again. They are kept in the database encrypted with a key made from `BATCHER_SIGNING_KEY`, so a new signing key makes them unreadable: they then count as not saved, with a warning. A stored secret is not sent to a new address: when the address of the head's node or of the L1 API changes to another host, its token or key has to be entered again.
+
+**If a saved value stops the service from starting**, it is left out with a warning and the environment is used. `SETTINGS_FROM_ENV=true` leaves out everything saved, which is also the way back after a change that starts but does not work.
+
+**Who gets in.** One password, a session of 12 hours in a cookie of the page alone, and every change checked to come from the page's own origin. Five wrong passwords within 15 minutes lock the address for 15 minutes, and 50 from all addresses lock the login for everybody until they age out. Sessions end when the process restarts, so a changed password ends them all. Behind a proxy set `TRUSTED_PROXY_HEADER`, or all visitors count as one address. The page is served over plain HTTP by the service itself: put TLS in front, and preferably a second lock such as Cloudflare Access on `/admin`.
+
+**History.** Idle cycles with the same reasons are one row. Cycles are kept for 14 days and at most 20,000 with work.
+
 ## Collecting fees
 
 Fees add up in an output at the script, marked with the batcher's and the operator's key hashes. Only the operator key can spend it, so this is run on the operator's own machine, never on the server. It needs Node 24, this repository, and at least 2 ADA at the address of the operator key, which pays the network fee and serves as collateral.
@@ -100,7 +116,7 @@ The fees go to the enterprise address of the operator key, or to `--to <address>
 
 ## Variables
 
-A missing or wrong variable stops the service at start with its name, never its value. An empty value counts as unset.
+A missing or wrong variable stops the service at start with its name, never its value. An empty value counts as unset. With [the console](#the-console), many of these can also be changed while the service runs.
 
 | Variable | Needed | What it is |
 | --- | --- | --- |
@@ -133,13 +149,15 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `RATE_LIMIT_IP_PER_MINUTE` | no | Requests of one client address, 300. |
 | `RATE_LIMIT_ADDRESS_PER_MINUTE` | no | Deposits, and separately withdrawals, one client may have built for one wallet, 10. |
 | `SWAGGER_ENABLED` | no | `true` serves the API documentation at `/docs`, `false` does not. Unset: off with `NODE_ENV=production`, which the image sets, and on otherwise. |
+| `ADMIN_PASSWORD` | no, secret | Opens [the console](#the-console) at `/admin`, at least 16 characters. Without it `/admin` answers 404. |
+| `SETTINGS_FROM_ENV` | no | `true` leaves out every setting saved on the console. |
 | `PORT`, `DATA_DIR` | no | 3000 and `./data` (`/data` in the image). |
 
 `fees collect` reads `CARDANO_NETWORK`, `L1_API_URL`, `L1_API_KEY`, `L1_REQUESTS_PER_SECOND`, `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` and `OPERATOR_SIGNING_KEY`, the operator's key itself, which the service never reads.
 
 `HYDRA_NODE_URL` and `L1_API_URL` may be without TLS, for a node or API on the same Docker network. The token or key then crosses that network in the clear, and the service says so once at start when the host is not the machine itself.
 
-Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_FILE`, `BATCHER_SIGNING_KEY_FILE`, `OPERATOR_SIGNING_KEY_FILE`, `CONTROL_PLANE_SECRET_FILE`, `HYDRAONE_WEBHOOK_SECRET_FILE`. `docker-compose.yml` insists on the plain variables, so files are for `docker run` or a compose file of your own.
+Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_FILE`, `BATCHER_SIGNING_KEY_FILE`, `OPERATOR_SIGNING_KEY_FILE`, `CONTROL_PLANE_SECRET_FILE`, `HYDRAONE_WEBHOOK_SECRET_FILE`, `ADMIN_PASSWORD_FILE`. `docker-compose.yml` insists on the plain variables, so files are for `docker run` or a compose file of your own.
 
 ## Operating it
 
@@ -159,6 +177,8 @@ Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_F
 
 **Refunds.** A deposit the head did not take in time is recovered by the service, to each player's own L1 wallet, with the fee paid back from the fee wallet. A deposit that no batch picked up can be taken back by its owner after `refund_after`, with a transaction from `POST /v1/refunds` that they sign. If the batcher is gone, the contract still lets the owner spend the order, but building that transaction then needs another tool, which this repository does not offer.
 
+**The database.** A database of an earlier version is upgraded at start. The history of cycles and batches and the settings saved on the console are in it, so losing the volume loses them; the service then runs on the environment.
+
 **Stopping and upgrading.** On `SIGTERM` the service stops taking requests, saves its state and exits within 30 seconds. A batch already sent is followed up after the restart.
 
 ## API
@@ -177,7 +197,9 @@ Lovelace is a string of digits in JSON, a time is ISO 8601. A deposit is at leas
 | `GET /v1/transfers/:txId`, `GET /v1/transfers?address=` | One transfer, or a wallet's history |
 | `GET /healthz` | |
 
-`game` is optional on a batcher of your own. The player API needs no token and is open to every origin, so that a page can always read why it was refused. With the HydraOne connection, a deposit whose `Origin` is not one of an enabled game's gets `403 GAME_NOT_ENABLED`. It refuses fields it does not know.
+`game` is optional on a batcher of your own. The console has its own API under `/admin/api`, with the types of its answers in [`src/console/contract.ts`](src/console/contract.ts).
+
+The player API needs no token and is open to every origin, so that a page can always read why it was refused. With the HydraOne connection, a deposit whose `Origin` is not one of an enabled game's gets `403 GAME_NOT_ENABLED`. It refuses fields it does not know.
 
 The admin API (`PUT /v1/admin/games/:slug`, `PUT /v1/admin/games`, `GET /v1/admin/games/:slug/stats`, `GET /v1/admin/status`) is signed: `X-HydraOne-Source: control-plane`, `X-HydraOne-Key-Id`, `X-HydraOne-Timestamp` (within 300 seconds) and `X-HydraOne-Signature`, which is `hex(HMAC_SHA256(secret, timestamp \n METHOD \n path \n body))` over the path and query of the request line and the exact bytes sent. A signed change is applied once. Fields the batcher does not know are ignored. A game with an older `revision` than the stored one is ignored, and a game missing from the full list is switched off.
 

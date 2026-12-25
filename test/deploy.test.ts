@@ -31,6 +31,7 @@ const env = {
   HYDRAONE_WEBHOOK_KEY_ID: 'batcher-test',
   HYDRAONE_WEBHOOK_SECRET: 'test-webhook-secret',
   MAX_DEPOSIT_LOVELACE: '100000000',
+  ADMIN_PASSWORD: 'test-password-do-not-use',
 };
 
 const compose = (args: string[], overrides: Record<string, string> = {}) =>
@@ -60,6 +61,7 @@ describe.runIf(process.env['DOCKER_TEST'])('the image under compose', () => {
     env.BATCHER_SIGNING_KEY,
     env.CONTROL_PLANE_SECRET,
     env.HYDRAONE_WEBHOOK_SECRET,
+    env.ADMIN_PASSWORD,
   ];
 
   it('answers, healthy, as the node user with a writable volume', async () => {
@@ -72,6 +74,9 @@ describe.runIf(process.env['DOCKER_TEST'])('the image under compose', () => {
     const info = await fetch(`http://127.0.0.1:${port}/v1/info`);
     expect(info.status).toBe(503);
     expect(await info.json()).toMatchObject({ error: { code: 'UNAVAILABLE' } });
+    // The console is there, and closed to whoever has no session.
+    const console = await fetch(`http://127.0.0.1:${port}/admin/api/session`);
+    expect(console.status).toBe(401);
     expect((await compose(['exec', '-T', 'batcher', 'sh', '-c', 'id -un && ls /data'])).stdout).toMatch(
       /^node\n[\s\S]*batcher\.db[\s\S]*games\.db[\s\S]*webhook\.db/,
     );
