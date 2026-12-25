@@ -2,6 +2,7 @@
 // did not take and giving the fees back (spec §4.2), and reading history from the chain.
 
 import type { DepositOrder } from '../../ports.ts';
+import type { Params } from '../record.ts';
 import { enterpriseAddress } from '../address.ts';
 import { ChainUnavailable, type TxOnChain } from '../chain/api.ts';
 import { readHydraDeposit, readOrder, type Commit } from '../contract.ts';
@@ -46,6 +47,18 @@ export const FEE_REFUND_VALID_SLOTS = 180;
 const HISTORY_LIMIT = 200;
 
 const hydraAddress = (engine: Engine) => enterpriseAddress(engine.script.hydraDepositHash, true);
+
+/**
+ * The fee an order was quoted by this service, or null for one made elsewhere. A player who
+ * signed it keeps that fee when the published one changes.
+ */
+export function quotedFee(engine: Engine, ref: string): bigint | null {
+  const transfer = engine.store.transferByRef(ref);
+  if (transfer?.kind === 'deposit' && transfer.unsignedCbor !== null) return transfer.fee;
+  // The batcher's own collateral order: the fee is kept with the job that placed it.
+  const job = engine.store.job(parseRef(ref).txHash);
+  return job?.kind === 'collateral' && job.data.fee !== undefined ? BigInt(job.data.fee) : null;
+}
 
 /** With this many stalled batches something is wrong with the head, and deposits pause. */
 export const MAX_STALLED = 2;
@@ -112,7 +125,7 @@ function returned(engine: Engine, job: Job, refunded: readonly string[]): void {
       }
     }
     settleOrders(engine, job, 'returned');
-    close(engine, job, 'done');
+    close(engine, job, 'done', { code: 'batch-recovered', message: "The money went back to the owners' wallets" });
   });
 }
 
@@ -134,11 +147,16 @@ function arrived(engine: Engine, world: World, order: JobOrder): boolean {
 function finished(engine: Engine, world: World, job: Job): void {
   const orders = job.data.orders ?? [];
   const there = orders.filter((o) => arrived(engine, world, o));
+  engine.trace.batch(job.txId, 'batch-head-took', 'The head took it');
   engine.store.atomic(() => {
     for (const order of there) engine.store.setStatus(order.ref, 'done', { seen: true });
     if (there.length === orders.length) close(engine, job, 'done');
   });
-  if (there.length !== orders.length) return;
+  if (there.length !== orders.length) {
+    const txId = job.txId;
+    engine.trace.why('deposit-not-listed', `the head took ${txId}, and not all of its outputs can be checked yet`, { txId });
+    return;
+  }
   engine.events.finalized.delete(job.txId);
   engine.events.activated.delete(job.txId);
   engine.events.expired.delete(job.txId);
@@ -153,9 +171,16 @@ async function hydraScript(engine: Engine): Promise<string> {
 }
 
 async function recover(engine: Engine, world: World, job: Job, deposit: Utxo, commits: Commit[]): Promise<void> {
-  if (engine.store.openJobs('recover').some((j) => j.data.depositTxId === job.txId)) return;
+  const txId = job.txId;
+  if (engine.store.openJobs('recover').some((j) => j.data.depositTxId === job.txId)) {
+    engine.trace.why('recovery-pending', `the recovery of ${txId} is on its way`, { txId });
+    return;
+  }
   const validFrom = msToSlot(job.data.deadline!) + 1;
-  if (world.tipSlot <= validFrom) return;
+  if (world.tipSlot <= validFrom) {
+    engine.trace.why('recovery-waits-deadline', `${txId} is recovered once the chain is past its deadline`, { txId });
+    return;
+  }
   const orders = job.data.orders ?? [];
   const refunds: FeeRefund[] = orders
     .filter((o) => !ownOrder(engine, o))
@@ -190,6 +215,9 @@ async function recover(engine: Engine, world: World, job: Job, deposit: Utxo, co
     cbor: engine.batcher.sign(tx.cbor),
     validTo,
     data: { depositTxId: job.txId, refunded: given.length ? given.filter((g) => g.fee > 0n).map(refOf) : [] },
+  });
+  engine.trace.batch(txId, 'batch-recovery-sent', 'Sent a transaction that takes the money back to its owners', {
+    txId: stored.txId,
   });
   await send(engine, stored);
 }
@@ -227,11 +255,15 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
         engine.store.saveJob(job);
         settleOrders(engine, job, 'batched');
       });
+      const txId = job.txId;
+      engine.trace.did('deposit-in-block', `the deposit batch ${txId} is in a block`, { txId }, txId);
     } else if (await cannotLand(engine, world, job)) {
       engine.store.atomic(() => {
         settleOrders(engine, job, 'waiting');
         close(engine, job, 'failed');
       });
+    } else {
+      engine.trace.why('deposit-waits-block', `${job.txId} waits for a block`, { txId: job.txId });
     }
     return;
   }
@@ -241,6 +273,9 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
     // Rolled back: the same bytes may be included again.
     job.onChain = false;
     engine.store.saveJob(job);
+    const txId = job.txId;
+    engine.trace.did('batch-rolled-back', `${txId} was rolled back`, { txId }, txId);
+    engine.trace.batch(txId, 'batch-rolled-back', 'Rolled back: it is sent again');
     return;
   }
   const deposit = tx.outputs[0]!;
@@ -268,12 +303,27 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
       activated !== (job.data.activated === true) ||
       stalled !== (job.data.stalled === true)
     ) {
+      const txId = job.txId;
+      const reached = (code: string, message: string, event: string) => {
+        engine.trace.did(code, message, { txId }, txId);
+        engine.trace.batch(txId, code, event);
+      };
+      if (activated && !job.data.activated) {
+        reached('batch-head-active', `the head is about to take ${txId}`, 'The head is about to take it');
+      }
+      if (stalled && !job.data.stalled) {
+        reached('batch-stalled', `the head has not taken ${txId} in time`, 'The head has not taken it in time');
+      }
+      if (overdue && !job.data.overdue) {
+        reached('batch-overdue', `the head will no longer take ${txId}`, 'The head will no longer take it');
+      }
       job.data.overdue = overdue;
       job.data.activated = activated;
       job.data.stalled = stalled;
       engine.store.saveJob(job);
     }
     if (chainTime > job.data.deadline!) await recover(engine, world, job, deposit, commits);
+    else engine.trace.why('deposit-waits-head', `${job.txId} waits for the head`, { txId: job.txId });
     return;
   }
 
@@ -281,7 +331,10 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
   if (!consumer) return;
   if (isRecovery(consumer, commits)) {
     // A recovery that a rollback undid would leave the money at the Hydra script.
-    if (!(await confirmed(engine, deposit.consumedBy))) return;
+    if (!(await confirmed(engine, deposit.consumedBy))) {
+      engine.trace.why('recovery-waits-block', `the recovery of ${job.txId} waits for more blocks`, { txId: job.txId });
+      return;
+    }
     const ours = engine.store.job(deposit.consumedBy);
     const refunded = ours?.data.refunded ?? (await markedRefunds(engine, deposit.consumedBy, consumer));
     for (const other of engine.store.openJobs('recover')) {
@@ -292,6 +345,8 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
   // Taken into the head. `done` waits for the node to say so too.
   if (finalized || (world.pendingDeposits !== null && !world.pendingDeposits.includes(job.txId))) {
     finished(engine, world, job);
+  } else {
+    engine.trace.why('deposit-waits-head', `${job.txId} waits for the head`, { txId: job.txId });
   }
 }
 
@@ -302,11 +357,16 @@ async function alone(engine: Engine, job: Job, work: () => Promise<void>): Promi
     warn(engine, `job-${job.txId}`, null);
   } catch (error) {
     if (error instanceof ChainUnavailable) throw error;
-    warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${(error as Error).message.slice(0, 250)}`);
+    const reason = `${job.kind} ${job.txId}: ${(error as Error).message.slice(0, 250)}`;
+    warn(engine, `job-${job.txId}`, reason);
+    engine.trace.fail('job-failed', reason, { kind: job.kind, txId: job.txId, reason: (error as Error).message.slice(0, 250) });
   }
 }
 
 export async function followDeposits(engine: Engine, world: World): Promise<void> {
+  if (!engine.store.openJobs('deposit', 'recover').length) {
+    engine.trace.why('no-deposit-batches', 'no deposit batch is on its way');
+  }
   for (const job of engine.store.openJobs('recover')) {
     // Once on chain, the deposit's own job reads the outcome and closes this one.
     await alone(engine, job, async () => {
@@ -331,16 +391,29 @@ export async function giveFeesBack(engine: Engine, world: World): Promise<void> 
       } else if (result.state === 'expired') close(engine, job, 'failed');
     });
   }
-  if (engine.store.openJobs('fee-refund').length || !engine.store.debts().length) return;
+  if (engine.store.openJobs('fee-refund').length) {
+    engine.trace.why('fee-refund-pending', 'a fee refund is on its way');
+    return;
+  }
+  if (!engine.store.debts().length) {
+    engine.trace.why('no-fee-owed', 'no fee is owed to anybody');
+    return;
+  }
   // A lost database may have sent a refund that is still on its way.
-  if (engine.now() < Number(engine.store.meta('refunds_after') ?? 0)) return;
+  if (engine.now() < Number(engine.store.meta('refunds_after') ?? 0)) {
+    engine.trace.why('fee-refund-holdoff', 'the database is new: fee refunds wait a few minutes for what may have been sent');
+    return;
+  }
 
   const history = await engine.chain.addressTransactions(engine.batcher.address, HISTORY_LIMIT);
   for (const txId of history) {
     if ((await engine.chain.metadata(txId, FEE_REFUND_LABEL)) === null) continue;
     const tx = await engine.chain.transaction(txId);
     if (tx && (await confirmed(engine, txId))) engine.store.paid(await markedRefunds(engine, txId, tx));
-    if (!engine.store.debts().length) return;
+    if (!engine.store.debts().length) {
+      engine.trace.why('fee-refund-found', 'the fees owed were given back already');
+      return;
+    }
   }
   // The smallest debts the wallet can pay: one too large must not hold back the rest.
   const wallet = feeWallet(engine, world);
@@ -359,7 +432,10 @@ export async function giveFeesBack(engine: Engine, world: World): Promise<void> 
       ? 'the fee wallet cannot give back every fee it owes; top it up'
       : null,
   );
-  if (!debts.length) return;
+  if (!debts.length) {
+    engine.trace.why('fee-refund-no-funds', 'the fee wallet cannot give back any of the fees it owes; top it up');
+    return;
+  }
   const validTo = world.tipSlot + FEE_REFUND_VALID_SLOTS;
   const tx = buildFeeRefund({
     params: world.params,
@@ -388,12 +464,29 @@ const jobOrder = (o: OrderUtxo<DepositOrder>, name: string): JobOrder => ({
 
 export async function startDepositBatch(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
   const { head, params } = world;
-  if (head.status !== 'Open' || !head.synced || !head.headId || !laneFree(engine)) return;
+  const no = (code: string, message: string, values: Params = {}) =>
+    engine.trace.why(code, `no deposit batch: ${message}`, values);
+  if (head.status !== 'Open' || !head.headId) return no('head-not-open', `the head is ${head.status}`, { status: head.status });
+  if (!head.synced) return no('head-not-synced', 'the node is not in sync with the chain');
+  if (!laneFree(engine)) {
+    const waiting = engine.store.openJobs('deposit').find((j) => !j.data.overdue && !j.data.stalled);
+    return waiting
+      ? no('deposit-batch-open', `${waiting.txId} is not finished`, { txId: waiting.txId })
+      : no('deposits-stalled', 'the head has not taken two batches');
+  }
   const timing = depositTiming(engine.script, head, engine.settings.depositWindowMs);
   warn(engine, 'deposit-timing', timing);
-  if (timing || !world.snapshot || headMinAdaTooLow(world) || nodeWalletLow(engine)) return;
+  if (timing) return no('deposit-timing', timing, { reason: timing });
+  if (!world.snapshot) return no('head-unreadable', 'the head cannot be read');
+  if (headMinAdaTooLow(world)) return no('head-min-ada', "the head's utxoCostPerByte is below L1's");
+  if (nodeWalletLow(engine)) return no('node-wallet-low', "the node's wallet is too low");
   const spendable = spendableLovelace(world) - reservedLovelace(engine, params);
-  if (spendable < engine.settings.pauseBelow) return;
+  const low = () =>
+    no('fee-wallet-low', `the fee wallet has ${spendable} lovelace free, and ${engine.settings.pauseBelow} are needed`, {
+      free: String(spendable),
+      pauseBelow: String(engine.settings.pauseBelow),
+    });
+  if (spendable < engine.settings.pauseBelow) return low();
 
   const busy = inFlight(engine);
   for (const cancel of engine.store.sentCancels()) busy.add(cancel.ref);
@@ -404,6 +497,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     fee: engine.settings.depositFee,
     now: engine.now(),
     excluded: new Set([...busy, ...brokenOrders(engine)]),
+    quoted: (ref) => quotedFee(engine, ref),
   };
   const atScript = world.script.map((utxo) => ({ utxo, order: readOrder(utxo.datum) }));
   const selected = selectDeposits(
@@ -420,7 +514,13 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     free -= cost;
     return true;
   });
-  if (!orders.length) return;
+  if (!orders.length) {
+    if (selected.length) return low();
+    const count = atScript.filter((o) => o.order?.kind === 'deposit' && o.order.batcher === engine.batcher.keyHash).length;
+    return count
+      ? no('no-eligible-deposits', `none of the ${count} orders at the script can be taken now`, { count })
+      : no('no-deposits', 'no order is waiting');
+  }
   const pots = atScript
     .filter(
       (o) =>
@@ -461,7 +561,8 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
       validTo,
     }),
   );
-  if (!built || !holdsLease(engine)) return;
+  if (!built) return no('batch-does-not-fit', 'no batch of the waiting orders fits the limits of the ledger');
+  if (!holdsLease(engine)) return no('not-holding-lease', 'this process stopped or lost its lease');
   // The names are stored with the signed batch before anybody else sees them.
   const job = engine.store.addJob({
     txId: built.tx.txId,
@@ -470,6 +571,9 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
     validTo,
     data: { orders: built.tx.rows.map((r) => jobOrder(r, r.name)), deadline, headId: head.headId },
   });
+  const count = built.tx.rows.length;
+  const amount = String(job.data.orders!.reduce((sum, o) => sum + BigInt(o.amount), 0n));
+  engine.trace.did('deposit-batch', `made a deposit batch of ${count} orders`, { orders: count, amount }, job.txId);
   await send(engine, job);
 }
 
@@ -514,6 +618,8 @@ export async function adoptBatch(engine: Engine, txId: string, { finished = fals
       settleOrders(engine, known, 'batched');
     });
     engine.log('warn', 'batch-reopened', { txId });
+    engine.trace.did('batch-reopened', `${txId} is in a block after all`, { txId }, txId);
+    engine.trace.batch(txId, 'batch-reopened', 'Found in a block after it was given up');
     return;
   }
   const tx = await engine.chain.transaction(txId);
@@ -566,6 +672,8 @@ export async function adoptBatch(engine: Engine, txId: string, { finished = fals
     if (recovered) returned(engine, job, refunded);
   });
   engine.log('info', 'rebuilt', { txId, orders: orders.length });
+  engine.trace.did('batch-rebuilt', `read ${txId} again from the chain`, { txId }, txId);
+  engine.trace.batch(txId, 'batch-rebuilt', 'Read again from the chain');
 }
 
 /**

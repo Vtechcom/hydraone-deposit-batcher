@@ -1,6 +1,7 @@
 // Signing keys. A key is held inside a closure and never appears in a message or a log.
 
 import type { PrivateKey } from '@emurgo/cardano-serialization-lib-nodejs';
+import { hkdfSync } from 'node:crypto';
 
 import { enterpriseAddress } from './address.ts';
 import { C } from './ledger.ts';
@@ -11,6 +12,8 @@ export interface Signer {
   address: string;
   /** Adds this key's witness to a transaction. */
   sign(txCbor: string): string;
+  /** A 256-bit key for another use, by HKDF from this one; `purpose` sets each use apart. */
+  derive(purpose: string): Buffer;
 }
 
 function parse(text: string): PrivateKey {
@@ -43,6 +46,9 @@ export function loadSigner(text: string, name: string): Signer {
       const tx = C.FixedTransaction.from_hex(txCbor);
       tx.sign_and_add_vkey_signature(key);
       return tx.to_hex();
+    },
+    derive(purpose) {
+      return Buffer.from(hkdfSync('sha256', key.as_bytes(), 'hydraone-deposit-batcher', purpose, 32));
     },
   };
 }

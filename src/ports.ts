@@ -7,6 +7,8 @@
 // Lovelace is a bigint here and a decimal string in JSON. Times are milliseconds since
 // the Unix epoch. Hashes are lower case hex.
 
+import type { Batch, BatchKind, BatchRow, Cycle, CycleRow, Text } from './console/contract.ts';
+
 export type Lovelace = bigint;
 /** 64 hex characters. */
 export type TxId = string;
@@ -242,6 +244,8 @@ export interface RunningBatch {
 export interface OperatorWarning {
   code: string;
   message: string;
+  /** What fills the message in, for the console to translate it. */
+  params?: Text['params'];
 }
 
 export interface OperatorStatus {
@@ -297,4 +301,61 @@ export interface BatcherCore extends EventOutbox {
   transfers(address: string): Promise<Transfer[]>;
   gameStats(game: string): Promise<GameStats>;
   operatorStatus(): Promise<OperatorStatus>;
+}
+
+// ---- what the console reads of the core ------------------------------------------------
+
+export type CycleFilter = 'all' | 'work' | 'error';
+
+export interface BatchQuery {
+  kind?: BatchKind;
+  state?: 'open' | 'closed';
+  before?: number;
+  limit: number;
+}
+
+/** Newest first; `next` is the `before` of the page after, or null. */
+export interface Page<T> {
+  items: T[];
+  next: number | null;
+}
+
+export interface HistoryReader {
+  /** The cycle that is running, with its steps so far. */
+  running(): Cycle | null;
+  lastCycle(): CycleRow | null;
+  cycles(filter: CycleFilter, before: number | undefined, limit: number): Page<CycleRow>;
+  cycle(id: number): Cycle | null;
+  batches(query: BatchQuery): Page<BatchRow>;
+  batchByTx(txId: string): Batch | null;
+}
+
+export interface WalletState {
+  address: string | null;
+  free: Lovelace | null;
+  warnBelow: Lovelace;
+  pauseBelow: Lovelace;
+}
+
+export interface CoreSnapshot {
+  head: { status: HeadStatus; id: string | null; synced: boolean };
+  /** The head last seen, also while the node cannot be reached or has none. */
+  lastHeadId: string | null;
+  depositsPaused: boolean;
+  wallets: { fee: WalletState; node: WalletState; feePot: Lovelace | null };
+  warnings: OperatorWarning[];
+  queue: { deposits: number; withdrawals: number; refunds: number };
+  /** Null while a cycle runs. */
+  nextCycleAt: number | null;
+}
+
+export interface ConsoleCore extends BatcherCore {
+  readonly history: HistoryReader;
+  snapshot(): CoreSnapshot;
+  /** Runs `work` between two cycles, never during one, and has the next one start soon. */
+  betweenCycles<T>(work: () => T): Promise<T>;
+  /** No further cycle starts: the service is about to be restarted. */
+  halt(): void;
+  /** Closes the database, once what is under way has ended. After `stop`. */
+  close(): void;
 }

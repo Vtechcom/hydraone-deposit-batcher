@@ -8,7 +8,8 @@ export interface BlockfrostOptions {
   /** The base the paths are appended to, `…/api/v0` included where the provider has it. */
   url: string;
   key: string;
-  requestsPerSecond: number;
+  /** A function when it may change while the client is in use. */
+  requestsPerSecond: number | (() => number);
   attempts?: number;
   timeoutMs?: number;
   fetch?: typeof fetch;
@@ -41,7 +42,8 @@ const toUtxo = (o: Output, txHash: string, index: number): Utxo => ({
 
 export function createBlockfrost(options: BlockfrostOptions): ChainApi {
   const base = options.url.replace(/\/+$/, '');
-  const spacing = 1000 / options.requestsPerSecond;
+  const rate = options.requestsPerSecond;
+  const spacing = typeof rate === 'function' ? () => 1000 / rate() : () => 1000 / rate;
   const attempts = options.attempts ?? 5;
   const timeout = options.timeoutMs ?? 20_000;
   const request = options.fetch ?? fetch;
@@ -52,7 +54,7 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
   /** One request after another, no closer than the rate allows. */
   async function turn(): Promise<void> {
     const at = Math.max(Date.now(), next);
-    next = at + spacing;
+    next = at + spacing();
     if (at > Date.now()) await sleep(at - Date.now());
   }
 

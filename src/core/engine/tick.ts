@@ -73,10 +73,15 @@ async function readWorld(engine: Engine): Promise<World> {
       if (!(error instanceof HeadUnavailable)) throw error;
       // Layer 1 work, refunds and recoveries among it, goes on without the head.
       warn(engine, 'head-api', error.message);
+      engine.trace.fail('head-unreadable', error.message, { reason: error.message });
     }
   }
   const headParams = open ? await readHeadParams(engine) : null;
   const tipSlot = msToSlot(engine.now());
+  // Kept for the console: which head the batches on their way were made for.
+  if (head.headId && engine.store.meta('head_id') !== head.headId) engine.store.setMeta('head_id', head.headId);
+  const count = script.length;
+  engine.trace.why('world-read', `the head is ${head.status}; ${count} outputs at the script`, { status: head.status, count });
   return { params, tipSlot, head, script, wallet: [], snapshot, pendingDeposits, headParams };
 }
 
@@ -99,7 +104,8 @@ async function readMoney(engine: Engine, world: World): Promise<boolean> {
   }
   if (!fresh(engine, engine.read.wallet, busy ? 0 : WALLET_IDLE_MS)) {
     engine.read.wallet = { at: engine.now(), value: await engine.chain.utxos(engine.batcher.address) };
-  }
+    engine.trace.why('money-read', 'read the fee wallet');
+  } else engine.trace.why('money-cached', 'nothing is going on: the fee wallet is read every five minutes');
   world.wallet = engine.read.wallet!.value;
   const keyHash = world.head.nodeKeyHash;
   const node = engine.read.nodeWallet;
@@ -145,6 +151,8 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
     warn(engine, 'reference-script', good ? null : 'SCRIPT_REFERENCE does not hold the validator of this service');
     const value = good ? { ...output, refScript: cbor } : null;
     engine.read.reference = { at: engine.now(), value };
+    if (good) engine.trace.why('reference-present', 'the validator is published');
+    else engine.trace.fail('reference-invalid', 'SCRIPT_REFERENCE does not hold the validator of this service');
     return value;
   }
   const found = world.wallet.find((u) => u.refScriptHash === hash);
@@ -152,6 +160,7 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
   if (found) {
     for (const job of jobs) if (await confirmed(engine, job.txId)) close(engine, job, 'done');
     warn(engine, 'reference-script', null);
+    engine.trace.why('reference-present', 'the validator is published');
     return { ...found, refScript: cbor };
   }
   warn(engine, 'reference-script', 'the validator is not published yet; batches wait');
@@ -159,12 +168,21 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
     // In a block and not listed yet: wait rather than publish a second copy.
     if ((await settle(engine, world, job)).state === 'expired') close(engine, job, 'failed');
   }
-  if (jobs.length) return null;
+  if (jobs.length) {
+    engine.trace.why('reference-pending', 'the validator is being published');
+    return null;
+  }
   const wallet = feeWallet(engine, world);
-  if (!wallet.funds.length) return null;
+  if (!wallet.funds.length) {
+    engine.trace.why('reference-no-funds', 'the validator is not published: the fee wallet has nothing to pay with');
+    return null;
+  }
   const validTo = Math.max(world.tipSlot, msToSlot(engine.now())) + PUBLISH_VALID_SLOTS;
   const tx = buildReferenceScript({ script: engine.script, params: world.params, wallet, validTo });
-  if (!holdsLease(engine)) return null;
+  if (!holdsLease(engine)) {
+    engine.trace.why('not-holding-lease', 'this process stopped or lost its lease');
+    return null;
+  }
   const job = engine.store.addJob({
     txId: tx.txId,
     kind: 'reference',
@@ -265,14 +283,17 @@ const feeFund = (engine: Engine, world: World): bigint =>
 /** Runs one pass. Null when another process holds the lease. */
 export async function tick(engine: Engine): Promise<Seen | null> {
   if (!holdsLease(engine)) return null;
+  engine.trace.begin();
   try {
-    const world = await readWorld(engine);
+    const world = await engine.trace.step('read-world', () => readWorld(engine));
     // Each part on its own: a failing deposit must not hold back withdrawals or refunds.
     // An empty database learns what is in flight before it starts anything.
     if (engine.store.meta('rebuilt_at') === null) await attempt(engine, 'rebuild', () => rebuild(engine));
     const ready = engine.store.meta('rebuilt_at') !== null;
-    await attempt(engine, 'discover', async () => discover(engine, world));
-    const busy = await readMoney(engine, world);
+    await attempt(engine, 'discover', async () =>
+      counted(engine, () => discover(engine, world), 'orders-found', 'found new orders', 'no-new-orders', 'no new order'),
+    );
+    const busy = await engine.trace.step('read-money', () => readMoney(engine, world));
     survey(engine, world);
     let reference: Utxo | null = null;
     await attempt(engine, 'reference-publish', async () => {
@@ -283,7 +304,16 @@ export async function tick(engine: Engine): Promise<Seen | null> {
     warnStalled(engine);
     await attempt(engine, 'follow-withdrawals', () => followWithdrawals(engine, world));
     warnUnproven(engine);
-    await attempt(engine, 'follow-players', () => followPlayers(engine, world));
+    await attempt(engine, 'follow-players', () =>
+      counted(
+        engine,
+        () => followPlayers(engine, world),
+        'transfers-updated',
+        'updated the orders of players',
+        'no-transfer-changes',
+        'no order of a player changed',
+      ),
+    );
     if (ready) {
       await attempt(engine, 'fee-refunds', () => giveFeesBack(engine, world));
       await attempt(engine, 'withdraw-head', () => startHeadWithdrawal(engine, world));
@@ -293,6 +323,14 @@ export async function tick(engine: Engine): Promise<Seen | null> {
         // Before the batch: what it places is for one of the next.
         await attempt(engine, 'collateral', () => keepCollateral(engine, world, found));
         await attempt(engine, 'deposit', () => startDepositBatch(engine, world, found));
+      } else {
+        for (const step of ['withdraw-l1', 'collateral', 'deposit']) {
+          engine.trace.skip(step, 'no-reference-script', 'the validator is not published yet');
+        }
+      }
+    } else {
+      for (const step of ['fee-refunds', 'withdraw-head', 'withdraw-l1', 'collateral', 'deposit']) {
+        engine.trace.skip(step, 'rebuild-pending', 'what is in flight has not been read from the chain yet');
       }
     }
     engine.store.prune();
@@ -310,12 +348,30 @@ export async function tick(engine: Engine): Promise<Seen | null> {
     if (!(error instanceof ChainUnavailable) && !(error instanceof HeadUnavailable)) throw error;
     warn(engine, error instanceof ChainUnavailable ? 'chain' : 'head-api', error.message);
     return null;
+  } finally {
+    engine.trace.end();
   }
+}
+
+/** A step that did something if it changed an order. */
+async function counted(
+  engine: Engine,
+  work: () => void | Promise<void>,
+  code: string,
+  message: string,
+  none: string,
+  nothing: string,
+): Promise<void> {
+  const before = engine.store.changes;
+  await work();
+  const count = engine.store.changes - before;
+  if (count) engine.trace.did(code, `${message} (${count})`, { count });
+  else engine.trace.why(none, nothing);
 }
 
 async function attempt(engine: Engine, what: string, work: () => Promise<void>): Promise<void> {
   try {
-    await work();
+    await engine.trace.step(what, work);
     warn(engine, what, null);
   } catch (error) {
     warn(engine, what, (error as Error).message.slice(0, 300));

@@ -5,8 +5,9 @@ import { randomUUID } from 'node:crypto';
 
 import {
   BatcherError,
-  type BatcherCore,
   type BatcherInfo,
+  type ConsoleCore,
+  type CoreSnapshot,
   type BuiltDeposit,
   type BuiltTransaction,
   type DepositRequest,
@@ -28,6 +29,8 @@ import { msUntil } from './engine/budget.ts';
 import { headBusy, MAX_STALLED, stalledBatches } from './engine/deposits.ts';
 import { refundAddress } from './engine/players.ts';
 import { tick, type Seen } from './engine/tick.ts';
+import type { History } from './history.ts';
+import { Trace } from './record.ts';
 import { HeadUnavailable, type HeadApi, type HeadEvent } from './head/api.ts';
 import type { Signer } from './keys.ts';
 import { C, isSpendableFunds, minAda, msToSlot, parseRef, refOf, slotToMs, txIdOf, type Utxo } from './ledger.ts';
@@ -48,6 +51,8 @@ export interface ServiceDeps {
   batcher: Signer;
   settings: ServiceSettings;
   gate: GameGate;
+  /** Where the cycles are recorded; without it they are not. */
+  history?: History;
   now?: () => number;
   log?: Log;
   /** How long the loop rests while something is under way, and while nothing is. */
@@ -84,8 +89,11 @@ export function smallestWithdrawal(coinsPerUtxoByte: number): bigint {
   return least > MIN_WITHDRAWAL ? least : MIN_WITHDRAWAL;
 }
 
-export class Service implements BatcherCore {
+export class Service implements ConsoleCore {
   readonly engine: Engine;
+  readonly #history: History | null;
+  /** When the next cycle is due while the loop rests; null while one runs. */
+  #nextCycleAt: number | null = null;
   readonly #gate: GameGate;
   readonly #settings: ServiceSettings;
   readonly #interval: number;
@@ -103,6 +111,9 @@ export class Service implements BatcherCore {
     this.#settings = deps.settings;
     this.#interval = deps.intervalMs ?? 10_000;
     this.#idleInterval = deps.idleIntervalMs ?? 30_000;
+    this.#history = deps.history ?? null;
+    const now = deps.now ?? Date.now;
+    const log: Log = deps.log ?? (() => {});
     this.engine = {
       chain: deps.chain,
       head: deps.head,
@@ -110,8 +121,9 @@ export class Service implements BatcherCore {
       script: deps.script,
       batcher: deps.batcher,
       settings: deps.settings,
-      now: deps.now ?? Date.now,
-      log: deps.log ?? (() => {}),
+      now,
+      log,
+      trace: new Trace(this.#history, now, (reason) => log('warn', 'record-failed', { reason })),
       holder: randomUUID(),
       events: {
         finalized: new Set(),
@@ -160,6 +172,69 @@ export class Service implements BatcherCore {
     return this.#active;
   }
 
+  // ---- what the console asks -------------------------------------------------------------
+
+  get history(): History {
+    if (!this.#history) throw new Error('This service keeps no history.');
+    return this.#history;
+  }
+
+  betweenCycles<T>(work: () => T): Promise<T> {
+    // The chain of the passes is the lock of the cycle.
+    const done = this.#pass.then(work);
+    this.#pass = done.then(
+      () => this.#wakeUp(),
+      () => {},
+    );
+    return done;
+  }
+
+  halt(): void {
+    this.#running = false;
+    this.engine.stopping = true;
+    this.#wake?.();
+  }
+
+  close(): void {
+    void Promise.allSettled([this.#loop, this.#pass]).then(() => this.engine.store.close());
+  }
+
+  snapshot(): CoreSnapshot {
+    const { store, head, batcher, settings, read, warnings } = this.engine;
+    const state = head.state();
+    const seen = this.#seen;
+    const nodeKeyHash = state.nodeKeyHash ?? read.nodeWallet?.keyHash ?? null;
+    const transfers = store.transfersByStatus('submitted', 'waiting');
+    const standby = this.#active ? [] : [{ code: 'standby', message: 'another process holds the lease' }];
+    return {
+      head: { status: state.status, id: state.headId, synced: state.synced },
+      lastHeadId: store.meta('head_id'),
+      depositsPaused: this.#paused(),
+      wallets: {
+        fee: {
+          address: batcher.address,
+          free: seen ? seen.spendable - seen.reserved : null,
+          warnBelow: settings.warnBelow,
+          pauseBelow: settings.pauseBelow,
+        },
+        node: {
+          address: nodeKeyHash ? enterpriseAddress(nodeKeyHash) : null,
+          free: read.nodeWallet?.lovelace ?? null,
+          warnBelow: settings.nodeWalletWarnBelow,
+          pauseBelow: settings.nodeWalletPauseBelow,
+        },
+        feePot: seen?.feeFund ?? null,
+      },
+      warnings: [...warnings.values(), ...standby],
+      queue: {
+        deposits: transfers.filter((t) => t.kind === 'deposit').length,
+        withdrawals: transfers.filter((t) => t.kind === 'withdrawal').length,
+        refunds: store.debts().length,
+      },
+      nextCycleAt: this.#nextCycleAt,
+    };
+  }
+
   async #run(): Promise<void> {
     // The lease is renewed also while a long pass waits for the provider.
     const renew = setInterval(() => {
@@ -170,7 +245,9 @@ export class Service implements BatcherCore {
       if (!this.#running) break;
       await new Promise<void>((resolve) => {
         if (this.#woken) return resolve();
-        const timer = setTimeout(resolve, this.restMs());
+        const rest = this.restMs();
+        this.#nextCycleAt = this.engine.now() + rest;
+        const timer = setTimeout(resolve, rest);
         this.#wake = () => {
           clearTimeout(timer);
           resolve();
@@ -178,6 +255,7 @@ export class Service implements BatcherCore {
       });
       this.#wake = null;
       this.#woken = false;
+      this.#nextCycleAt = null;
     }
     clearInterval(renew);
   }

@@ -2,6 +2,7 @@
 // when the head closed. The head takes one thing at a time (spec §3.1, §6).
 
 import type { WithdrawOrder } from '../../ports.ts';
+import type { Params } from '../record.ts';
 import { enterpriseAddress } from '../address.ts';
 import { ChainUnavailable } from '../chain/api.ts';
 import { readOrder } from '../contract.ts';
@@ -9,7 +10,7 @@ import { refOf, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE, selectWithdrawals, WINDOW_MS, type WithdrawalRules } from '../select.ts';
 import type { Job, JobOrder } from '../store.ts';
 import { buildHeadWithdraw, buildL1Withdraw, type OrderUtxo } from '../tx/batch.ts';
-import { available, giveBack, spend } from './budget.ts';
+import { available, giveBack, msUntil, spend } from './budget.ts';
 import { headBusy } from './deposits.ts';
 import {
   brokenOrders,
@@ -62,10 +63,12 @@ function paidOut(engine: Engine, job: Job): void {
       const taken = engine.store.cancelOf(o.ref);
       engine.store.setStatus(o.ref, taken ? 'cancelled' : 'done', { seen: true });
     }
-    close(engine, job, 'done');
+    close(engine, job, 'done', { code: 'batch-done', message: 'Paid out on L1' });
   });
   engine.events.refused.delete(job.txId);
 }
+
+const RELEASED = { code: 'batch-released', message: 'Not paid out: its orders wait again' };
 
 /**
  * For a batch that was not paid out: the orders go back to waiting, those their owner took
@@ -77,7 +80,7 @@ function released(engine: Engine, job: Job, present: ReadonlySet<string>): void 
     for (const o of job.data.orders ?? []) {
       engine.store.setStatus(o.ref, present.has(o.ref) ? 'waiting' : 'cancelled', { seen: true });
     }
-    close(engine, job, 'failed');
+    close(engine, job, 'failed', RELEASED);
   });
   engine.events.refused.delete(job.txId);
 }
@@ -89,15 +92,22 @@ function released(engine: Engine, job: Job, present: ReadonlySet<string>): void 
  */
 async function decommit(engine: Engine, job: Job): Promise<void> {
   if (!holdsLease(engine)) return;
+  const first = job.sentAt === null;
   // Stored as sent before the request: a restart then knows the node may have it.
   job.sentAt = engine.now();
   engine.store.saveJob(job);
+  const txId = job.txId;
+  engine.trace.did(first ? 'batch-sent' : 'batch-resent', `sent the withdrawal ${txId} to the head`, { kind: job.kind, txId }, txId);
+  engine.trace.batch(txId, 'batch-sent', 'Sent to the head');
   const answer = await engine.head.decommit(job.cbor);
   // Another process may have taken over while this one waited.
   if (!holdsLease(engine)) return;
   // The node holds the request until the money is on L1, so no answer yet is the rule.
   engine.log('info', 'decommit', { txId: job.txId, answer: answer.ok ? 'ok' : answer.reason.slice(0, 80) });
-  if (answer.ok) job.data.accepted = true;
+  if (answer.ok) {
+    job.data.accepted = true;
+    engine.trace.batch(txId, 'batch-head-accepted', 'The head accepted the request');
+  }
   engine.store.saveJob(job);
 }
 
@@ -162,15 +172,22 @@ async function paidOnChain(engine: Engine, world: World, job: Job): Promise<bool
  */
 async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Promise<void> {
   if (paidByEvent(engine, job)) return paidOut(engine, job);
-  if (world.head.status === 'Unreachable') return;
+  const txId = job.txId;
+  const waits = (code: string, message: string) => engine.trace.why(code, `the withdrawal ${txId} ${message}`, { txId });
+  if (world.head.status === 'Unreachable') return waits('withdrawal-waits-head', 'waits: the head cannot be reached');
   const open = world.head.status === 'Open';
-  if (open && !world.snapshot) return;
+  if (open && !world.snapshot) return waits('withdrawal-waits-head', 'waits: the head cannot be read');
   const orders = job.data.orders ?? [];
   const refusal = engine.events.refused.get(job.txId);
   engine.events.refused.delete(job.txId);
   if (refusal !== undefined && !/AlreadyInFlight/.test(refusal)) {
     job.data.refused = true;
     engine.store.saveJob(job);
+    engine.trace.fail('head-refused', `the head refused the withdrawal ${txId}: ${refusal.slice(0, 100)}`, {
+      txId,
+      reason: refusal.slice(0, 100),
+    });
+    engine.trace.batch(txId, 'batch-head-refused', 'The head refused it', { reason: refusal.slice(0, 100) });
   }
   const since = engine.now() - (job.sentAt ?? job.createdAt);
 
@@ -184,7 +201,7 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
         const unanswered = !job.data.accepted && !job.data.refused;
         if (unanswered && since >= RESEND_MS && !headBusy(engine, world.pendingDeposits ?? [])) {
           await decommit(engine, job);
-        }
+        } else waits('withdrawal-waits-head', 'waits for the head');
         return;
       }
       // An order was taken back by its owner: this transaction can no longer apply.
@@ -192,13 +209,14 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
     }
   } else if (orders.every((o) => engine.store.transferByRef(o.ref) === null)) {
     // The fanout carried the orders to L1 under new references: they are paid there.
-    return close(engine, job, 'failed');
+    return close(engine, job, 'failed', { code: 'batch-released', message: 'The head closed: its orders are paid on L1' });
   }
 
   // Gone from the head, or the head closed: only L1 says whether it was paid.
-  if (open && since < SEARCH_AFTER_MS) return;
+  const payout = () => waits('withdrawal-waits-payout', 'waits for its payout on L1');
+  if (open && since < SEARCH_AFTER_MS) return payout();
   const every = job.data.unproven ? UNPROVEN_AFTER_MS : SEARCH_EVERY_MS;
-  if (job.data.searchedAt !== undefined && engine.now() - job.data.searchedAt < every) return;
+  if (job.data.searchedAt !== undefined && engine.now() - job.data.searchedAt < every) return payout();
   job.data.searchedAt = engine.now();
   engine.store.saveJob(job);
   if (await paidOnChain(engine, world, job)) return paidOut(engine, job);
@@ -214,27 +232,38 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
   if (since >= UNPROVEN_AFTER_MS && !job.data.unproven) {
     job.data.unproven = true;
     engine.store.saveJob(job);
+    engine.trace.fail('withdrawal-unproven', `no payout of ${txId} was found on L1`, { txId });
+    engine.trace.batch(txId, 'batch-unproven', 'No payout was found on L1');
+    return;
   }
+  payout();
 }
 
 export async function followWithdrawals(engine: Engine, world: World): Promise<void> {
+  if (!engine.store.openJobs('withdraw-head', 'withdraw-l1').length) {
+    engine.trace.why('no-withdrawal-batches', 'no withdrawal batch is on its way');
+  }
   for (const job of engine.store.openJobs('withdraw-head', 'withdraw-l1')) {
     try {
       if (job.kind === 'withdraw-head') {
         await followHeadWithdrawal(engine, world, job);
       } else {
         const result = await settle(engine, world, job);
+        const { txId } = job;
         if (result.state === 'onchain') {
           if (await confirmed(engine, job.txId)) paidOut(engine, job);
+          else engine.trace.why('withdrawal-waits-block', `the withdrawal ${txId} waits for more blocks`, { txId });
         } else if (result.state === 'expired') {
           released(engine, job, new Set((job.data.orders ?? []).map((o) => o.ref)));
-        }
+        } else engine.trace.why('withdrawal-waits-block', `the withdrawal ${txId} waits for a block`, { txId });
       }
       warn(engine, `job-${job.txId}`, null);
     } catch (error) {
       // One job that fails must not stop the others.
       if (error instanceof ChainUnavailable) throw error;
-      warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${(error as Error).message.slice(0, 250)}`);
+      const reason = (error as Error).message.slice(0, 250);
+      warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${reason}`);
+      engine.trace.fail('job-failed', `${job.kind} ${job.txId}: ${reason}`, { kind: job.kind, txId: job.txId, reason });
     }
   }
 }
@@ -248,10 +277,14 @@ const rules = (engine: Engine, world: World, excluded: Set<string>): WithdrawalR
 
 export async function startHeadWithdrawal(engine: Engine, world: World): Promise<void> {
   const { head, snapshot } = world;
-  if (head.status !== 'Open' || !head.synced || !snapshot) return;
-  if (!world.pendingDeposits || !world.headParams) return;
-  if (engine.store.openJobs('withdraw-head').some((j) => !j.data.unproven)) return;
-  if (headBusy(engine, world.pendingDeposits)) return;
+  const no = (code: string, message: string, values: Params = {}) =>
+    engine.trace.why(code, `no withdrawal from the head: ${message}`, values);
+  if (head.status !== 'Open') return no('head-not-open', `the head is ${head.status}`, { status: head.status });
+  if (!head.synced) return no('head-not-synced', 'the node is not in sync with the chain');
+  if (!snapshot || !world.pendingDeposits || !world.headParams) return no('head-unreadable', 'the head cannot be read');
+  const open = engine.store.openJobs('withdraw-head').find((j) => !j.data.unproven);
+  if (open) return no('withdrawal-batch-open', `${open.txId} is not finished`, { txId: open.txId });
+  if (headBusy(engine, world.pendingDeposits)) return no('head-busy', 'the head is taking a deposit');
   const waiting = withdrawOrders(snapshot.filter((u) => u.address === engine.script.address));
   const budget = available(engine, 'decommit');
   warn(
@@ -261,7 +294,11 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
       ? `${waiting.length} withdrawals are waiting; the head's budget of decommits is used up`
       : null,
   );
-  if (budget < 1) return;
+  if (!waiting.length) return no('no-withdrawals', 'no order is waiting');
+  if (budget < 1) {
+    const seconds = Math.ceil(msUntil(engine, 'decommit', 1) / 1000);
+    return no('withdrawal-budget-used-up', `the budget of the head allows the next one in ${seconds} s`, { seconds });
+  }
 
   const excluded = new Set(engine.store.sentCancels().map((c) => c.ref));
   const now = engine.now();
@@ -271,7 +308,10 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
     quota: (owner) => engine.settings.withdrawalsPerDay - engine.store.picksSince(owner, now - WINDOW_MS),
     counted: (ref) => engine.store.picked(ref),
   });
-  if (!chosen.length) return;
+  if (!chosen.length) {
+    const count = waiting.length;
+    return no('withdrawals-held', `${count} waiting orders cannot be taken now (their limit, or not payable)`, { count });
+  }
 
   // Outputs of a deposit not yet final are listed and cannot be spent.
   const unripe = new Set(engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.head)));
@@ -281,15 +321,20 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
     )
     .sort((a, b) => (a.lovelace < b.lovelace ? -1 : 1))[0];
   // The status says so; collateral.ts puts it there.
-  if (!collateral) return;
+  if (!collateral) return no('no-collateral', 'the head holds no collateral of the batcher');
 
   const params = world.headParams;
   const validTo = nowSlot(engine, world) + WITHDRAW_VALID_SLOTS;
   const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildHeadWithdraw({ script: engine.script, params, batcher: engine.batcher.keyHash, orders, collateral, validTo }),
   );
-  if (!built || !holdsLease(engine)) return;
+  if (!built) return no('batch-does-not-fit', 'no batch of the waiting orders fits the limits of the ledger');
+  if (!holdsLease(engine)) return no('not-holding-lease', 'this process stopped or lost its lease');
   const orders = jobOrders(built.used);
+  engine.trace.did('withdrawal-batch', `made a withdrawal of ${orders.length} orders from the head`, {
+    orders: orders.length,
+    amount: String(orders.reduce((sum, o) => sum + BigInt(o.amount), 0n)),
+  }, built.tx.txId);
   const job = engine.store.atomic(() => {
     spend(engine, 'decommit');
     for (const o of orders) {
@@ -308,7 +353,15 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
 }
 
 export async function startL1Withdrawal(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
-  if (engine.store.openJobs('withdraw-l1').length || available(engine, 'l1') < 1) return;
+  const no = (code: string, message: string, values: Params = {}) =>
+    engine.trace.why(code, `no withdrawal on L1: ${message}`, values);
+  const [open] = engine.store.openJobs('withdraw-l1');
+  if (open) return no('withdrawal-batch-open', `${open.txId} is not finished`, { txId: open.txId });
+  if (!withdrawOrders(world.script).length) return no('no-withdrawals', 'no order is waiting');
+  if (available(engine, 'l1') < 1) {
+    const seconds = Math.ceil(msUntil(engine, 'l1', 1) / 1000);
+    return no('withdrawal-budget-used-up', `the next one may be made in ${seconds} s`, { seconds });
+  }
   const excluded = inFlight(engine);
   for (const cancel of engine.store.sentCancels()) excluded.add(cancel.ref);
   // While the head may be open, only an order that was in it is paid here: anybody can
@@ -325,15 +378,21 @@ export async function startL1Withdrawal(engine: Engine, world: World, referenceS
     'l1-withdrawals-held',
     chosen.length && short ? 'withdrawals on L1 wait: the fee wallet holds only what is owed to players' : null,
   );
-  if (!chosen.length || short) return;
+  if (!chosen.length) return no('no-withdrawals', 'no order can be paid on L1 now');
+  if (short) return no('fee-wallet-reserved', 'the fee wallet holds only what is owed to players');
   const wallet = feeWallet(engine, world);
-  if (!wallet.funds.length) return;
+  if (!wallet.funds.length) return no('fee-wallet-empty', 'the fee wallet has nothing to pay with');
   const validTo = nowSlot(engine, world) + WITHDRAW_VALID_SLOTS;
   const built = buildWhatFits(engine, chosen, (orders: OrderUtxo<WithdrawOrder>[]) =>
     buildL1Withdraw({ referenceScript, params: world.params, wallet, orders, validTo }),
   );
-  if (!built || !holdsLease(engine)) return;
+  if (!built) return no('batch-does-not-fit', 'no batch of the waiting orders fits the limits of the ledger');
+  if (!holdsLease(engine)) return no('not-holding-lease', 'this process stopped or lost its lease');
   const orders = jobOrders(built.used);
+  engine.trace.did('withdrawal-batch', `made a withdrawal of ${orders.length} orders on L1`, {
+    orders: orders.length,
+    amount: String(orders.reduce((sum, o) => sum + BigInt(o.amount), 0n)),
+  }, built.tx.txId);
   const job = engine.store.atomic(() => {
     spend(engine, 'l1');
     for (const o of orders) engine.store.setStatus(o.ref, 'batched', { seen: true });

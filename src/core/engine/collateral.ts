@@ -7,6 +7,7 @@ import type { DepositOrder } from '../../ports.ts';
 import { readHydraDeposit, readOrder } from '../contract.ts';
 import { msToSlot, refOf, type Utxo } from '../ledger.ts';
 import { depositEligible, REFUND_AFTER_MS, type DepositRules } from '../select.ts';
+import type { JobData } from '../store.ts';
 import type { OrderUtxo } from '../tx/batch.ts';
 import { NotEnoughFunds } from '../tx/build.ts';
 import { buildDepositOrder, buildRefund } from '../tx/player.ts';
@@ -27,7 +28,7 @@ import {
   type Engine,
   type World,
 } from './context.ts';
-import { adoptBatch } from './deposits.ts';
+import { adoptBatch, quotedFee } from './deposits.ts';
 
 const VALID_SLOTS = 180;
 /** What the order and its batch may cost the fee wallet beside the money that moves. */
@@ -38,6 +39,11 @@ const HISTORY = 50;
 export const NONE = 'the batcher has no ADA in the head to put up as collateral; withdrawals wait';
 const COMING = 'the collateral of the batcher is on its way into the head; withdrawals wait for it';
 const LOW = `${NONE}. The fee wallet is too low to put some there: top it up`;
+const CODES = new Map([
+  [NONE, 'collateral-waits'],
+  [COMING, 'collateral-coming'],
+  [LOW, 'collateral-wallet-low'],
+]);
 
 /**
  * Deposit orders the batcher's key owns. Anybody can write one, so only one of ADA alone counts:
@@ -60,6 +66,7 @@ const takeable = (engine: Engine, world: World, order: OrderUtxo<DepositOrder>):
     fee: engine.settings.depositFee,
     now: engine.now(),
     excluded: new Set(),
+    quoted: (ref) => quotedFee(engine, ref),
   };
   return depositEligible(order, rules);
 };
@@ -95,7 +102,12 @@ async function follow(engine: Engine, world: World): Promise<void> {
   }
 }
 
-async function store(engine: Engine, tx: { cbor: string; txId: string }, validTo: number, refunded?: string): Promise<void> {
+async function store(
+  engine: Engine,
+  tx: { cbor: string; txId: string },
+  validTo: number,
+  data: JobData,
+): Promise<void> {
   if (!holdsLease(engine)) return;
   // Stored before it is sent: a restart then sends the same bytes and builds no second one.
   const job = engine.store.addJob({
@@ -103,7 +115,7 @@ async function store(engine: Engine, tx: { cbor: string; txId: string }, validTo
     kind: 'collateral',
     cbor: engine.batcher.sign(tx.cbor),
     validTo,
-    data: refunded ? { refunded: [refunded] } : {},
+    data,
   });
   await send(engine, job);
 }
@@ -133,7 +145,8 @@ async function takeBack(engine: Engine, world: World, referenceScript: Utxo): Pr
     validTo,
     inHead: false,
   });
-  await store(engine, tx, validTo, refOf(dead.utxo));
+  await store(engine, tx, validTo, { refunded: [refOf(dead.utxo)] });
+  engine.trace.did('collateral-taken-back', 'took back an order of the collateral that no batch can take', {}, tx.txId);
 }
 
 /** Places the order when the head lacks collateral. Returns what the operator should know. */
@@ -195,15 +208,30 @@ async function place(engine: Engine, world: World, headId: string): Promise<stri
     if (error instanceof NotEnoughFunds) return LOW;
     throw error;
   }
-  await store(engine, tx, validTo);
+  await store(engine, tx, validTo, { fee: String(fee) });
+  engine.trace.did('collateral-placed', `placed ${total - fee} lovelace of collateral for the head`, {
+    amount: String(total - fee),
+  }, tx.txId);
   return COMING;
 }
 
 export async function keepCollateral(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
   await follow(engine, world);
-  if (!engine.settings.headCollateral) return;
+  if (!engine.settings.headCollateral) {
+    engine.trace.why('collateral-disabled', 'the service keeps no collateral in the head: its amount is 0');
+    return;
+  }
   const { status, headId } = world.head;
-  warn(engine, 'head-collateral', status === 'Open' && headId ? await place(engine, world, headId) : null);
+  if (status === 'Open' && headId) {
+    const missing = await place(engine, world, headId);
+    warn(engine, 'head-collateral', missing);
+    if (missing !== null) engine.trace.why(CODES.get(missing) ?? 'collateral-waits', missing);
+    else if (world.snapshot) engine.trace.why('collateral-present', 'the head holds the collateral');
+    else engine.trace.why('head-unreadable', 'the head cannot be read');
+  } else {
+    warn(engine, 'head-collateral', null);
+    engine.trace.why('head-not-open', `no collateral is placed: the head is ${status}`, { status });
+  }
   // Last: whatever goes wrong with an old order does not keep the collateral from the head.
   await takeBack(engine, world, referenceScript);
 }

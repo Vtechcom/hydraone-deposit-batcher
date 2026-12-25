@@ -39,6 +39,8 @@ export interface DepositRules {
   now: number;
   /** References taken by a transaction in flight, or found to break a batch. */
   excluded: ReadonlySet<string>;
+  /** The fee this service quoted for an order it built. */
+  quoted?: (ref: string) => bigint | null;
   size?: number;
 }
 
@@ -50,9 +52,8 @@ export const depositEligible = (o: OrderUtxo<DepositOrder>, rules: DepositRules)
   ownsRecipient(o.order) &&
   o.order.operator === rules.operator &&
   o.order.headId === rules.headId &&
-  // The published fee, or one published before it was lowered.
-  o.order.fee >= rules.fee &&
-  o.order.fee <= 2n * rules.fee &&
+  // The published fee, or one published before it was lowered; an order built here keeps its own.
+  ((o.order.fee >= rules.fee && o.order.fee <= 2n * rules.fee) || rules.quoted?.(refOf(o.utxo)) === o.order.fee) &&
   o.utxo.lovelace - o.order.fee >= MIN_DEPOSIT &&
   o.order.refundAfter - rules.now >= REFUND_MARGIN_MS;
 
