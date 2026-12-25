@@ -38,10 +38,19 @@ A studio can run its own batcher next to its own head, from the same image. Its 
 
 1. **A Hydra head on preprod** run with `--deposit-activation 10` and `--deposit-period 300`, and a token of its node with full rights. The head's `utxoCostPerByte` must not be below L1's, or the batcher takes no deposits.
 2. **A Blockfrost-compatible API of preprod** that says, at `/txs/{hash}/utxos`, which transaction spent an output (`consumed_by_tx`). The service cannot follow a deposit without it.
-3. **Two keys.** The **batcher** key lives on the server: it signs batches and pays their fees. The **operator** key collects the fees: only its hash goes to the server, never the key.
-4. **ADA in the batcher's L1 wallet**, the enterprise address of its key: about 200 tADA. By default the operator is warned below 60 and no deposits are taken below 40. On top of that the service publishes the contract's reference script once from this wallet, which holds about 16 ADA, unless `SCRIPT_REFERENCE` names one.
+3. **Two keys.** The **batcher** key lives on the server: it signs batches and pays their fees. The **operator** key collects the fees: only its hash goes to the server, never the key. Make both on your own machine, with Node 24 and this repository:
+
+   ```bash
+   pnpm install && pnpm build
+   node dist/core/cli.js keys new --out batcher.skey
+   node dist/core/cli.js keys new --out operator.skey
+   ```
+
+   Each prints the key hash and the preprod address, never the key, and writes a cardano-cli signing key readable by you alone; an existing file is never written over. `keys show <file>` prints the same two again. On the server, `BATCHER_SIGNING_KEY` is the `cborHex` value in `batcher.skey` and `OPERATOR_KEY_HASH` is the key hash of the operator key. Keep `operator.skey` off the server.
+4. **ADA in the batcher's L1 wallet**, the address `keys new` printed for it: about 200 tADA. By default the operator is warned below 60 and no deposits are taken below 40.
 5. **ADA in the node's own wallet**, which pays the increments and decrements of the head: warned below 30, deposits paused below 10.
-6. **One ADA-only UTxO of at least 1 ADA in the head at the batcher's address**, the collateral of withdrawals; it is not spent. The simplest way to put it there is a deposit to that address through `POST /v1/deposits`, signed with the batcher key. Without it withdrawals wait, and the status says `head-collateral`.
+
+The rest the service does itself from the batcher's wallet. It publishes the contract's reference script once, which holds about 16 ADA, unless `SCRIPT_REFERENCE` names one. And it keeps the collateral of withdrawals in the head: when the head has no ADA of the batcher's, it deposits 3 ADA (`HEAD_COLLATERAL_LOVELACE`) to the batcher's own address, paying the deposit fee like anybody. The collateral is not spent, so this happens once for a head.
 
 ```bash
 cp .env.example .env   # fill it in
@@ -61,7 +70,7 @@ The image builds on amd64 and arm64. Data is in the volume `batcher-data` at `/d
 
 ## Collecting fees
 
-Fees add up in an output at the script, marked with the batcher's and the operator's key hashes. Only the operator key can spend it, so this is run on the operator's own machine, never on the server. It needs Node 24, this repository, and at least 2 ADA at the enterprise address of the operator key, which pays the network fee and serves as collateral.
+Fees add up in an output at the script, marked with the batcher's and the operator's key hashes. Only the operator key can spend it, so this is run on the operator's own machine, never on the server. It needs Node 24, this repository, and at least 2 ADA at the address of the operator key, which pays the network fee and serves as collateral.
 
 ```bash
 pnpm install && pnpm build
@@ -95,6 +104,7 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `NODE_WALLET_PAUSE_BELOW_LOVELACE` | no | No new deposits below this much in the node's wallet, 10000000. |
 | `NODE_WALLET_WARN_BELOW_LOVELACE` | no | The operator is warned below this much, 30000000. |
 | `WITHDRAWALS_PER_DAY` | no | Withdrawals of one key in 24 hours, 10. A withdrawal over it waits. |
+| `HEAD_COLLATERAL_LOVELACE` | no | The collateral the service puts into the head from the fee wallet, 3000000 (3 ADA). At least 3 ADA, or `0` to do it yourself. |
 | `WITHDRAWAL_BATCHES_BURST` | no | Withdrawal batches the head may make at once, 6. |
 | `WITHDRAWAL_BATCH_REFILL_SECONDS` | no | Seconds until it may make one more, 300. Orders that are on L1 are batched once per this period. |
 | `DEPOSIT_STALL_SECONDS` | no | A deposit batch the head has not taken this long after its activation is stalled, 600. It is followed to its end while the next one runs; with two stalled, deposits pause. |
@@ -123,6 +133,8 @@ Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_F
 **State.** `GET /v1/info` says whether deposits are paused. With the HydraOne connection, the signed `GET /v1/admin/status` also gives the head's status, the balances of the fee wallet and the fee pot, the running batch and warnings.
 
 **When deposits are paused.** The batcher stops taking new deposits when the fee wallet or the node's wallet is below its limit, the node is not in sync, the head is not `Open`, the node's deposit period does not fit the contract, the head's `utxoCostPerByte` is below L1's, or two deposit batches are stalled. Withdrawals and refunds are still accepted. The logs and, if connected, the warnings of the status say which. Nothing needs to be done for players whose orders are waiting.
+
+**Collateral in the head.** While it is missing, withdrawals wait and the warnings of the status say `head-collateral`: that it is on its way, or that the fee wallet is too low to send it, in which case nothing is done until it is topped up. It is one deposit order for the batcher's own address, batched like any other, with no game, no history and no report to HydraOne. Never a second one while one is on its way, also after a restart or a lost database: the chain is read first, and a new database waits a few minutes for what the old one may have sent. A new head gets its own. An order that no batch took in time, because the head closed first, comes back to the fee wallet after `refund_after`. With `HEAD_COLLATERAL_LOVELACE=0`, deposit at least 1 ADA to the batcher's address through `POST /v1/deposits` yourself, signed with the batcher key.
 
 **Withdrawals in a rush.** Each withdrawal batch costs the node's wallet a decrement, and anybody who can reach the head can write an order into it. So the head has a budget: a quiet head pays out at once, and once the burst is used up orders gather into batches of 20, one per refill period, the keys with the fewest orders waiting going first. A waiting withdrawal can be taken back through `POST /v1/refunds`.
 
