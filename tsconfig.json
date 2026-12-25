@@ -10,6 +10,8 @@
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
     "erasableSyntaxOnly": true,
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
     "verbatimModuleSyntax": true,
     "rewriteRelativeImportExtensions": true,
     "resolveJsonModule": true,

@@ -22,6 +22,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@types/express": "5.0.6",
     "@types/node": "^24.19.5",
     "eslint": "^10.17.0",
     "typescript": "~6.0.3",
@@ -30,6 +31,14 @@
   },
   "dependencies": {
     "@emurgo/cardano-serialization-lib-nodejs": "17.0.0",
-    "scalus": "1.5.0"
+    "@nestjs/common": "11.2.15",
+    "@nestjs/core": "11.2.15",
+    "@nestjs/platform-express": "11.2.15",
+    "@nestjs/swagger": "11.4.8",
+    "express": "5.2.1",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "scalus": "1.5.0",
+    "zod": "4.6.7"
   }
 }
