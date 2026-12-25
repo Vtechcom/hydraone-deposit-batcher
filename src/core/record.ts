@@ -21,11 +21,14 @@ export interface Recorder {
 
 export type Params = Text['params'];
 
+/** A signed transaction is far longer than any hash or reference; none is kept or shown. */
+export const cutHex = (value: string): string => value.replace(/[0-9a-fA-F]{120,}/g, '[hex]');
+
 export const text = (code: string, message: string, params: Params = {}): Text => ({ code, params, message });
 
 /**
  * The recorder of one engine. A failure to record never reaches the loop: it is said once in the
- * log, and again only after something was recorded in between.
+ * log, and again only after a whole cycle was recorded in between.
  */
 export class Trace {
   readonly #recorder: Recorder | null;
@@ -41,14 +44,15 @@ export class Trace {
     this.#failed = failed;
   }
 
-  #safe(record: (recorder: Recorder) => void): void {
-    if (!this.#recorder) return;
+  #safe(record: (recorder: Recorder) => void): boolean {
+    if (!this.#recorder) return false;
     try {
       record(this.#recorder);
-      this.#failing = false;
+      return true;
     } catch (error) {
       if (!this.#failing) this.#failed((error as Error).message.slice(0, 300));
       this.#failing = true;
+      return false;
     }
   }
 
@@ -63,7 +67,7 @@ export class Trace {
     if (!cycle) return;
     this.#cycle = null;
     cycle.durationMs = this.#now() - cycle.startedAt;
-    this.#safe((r) => r.finished(cycle));
+    if (this.#safe((r) => r.finished(cycle))) this.#failing = false;
   }
 
   /** Runs one step. What it throws is noted and thrown on. */

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { Service, type ServiceSettings } from '../src/core/service.ts';
+import { History } from '../src/core/history.ts';
 import { Store } from '../src/core/store.ts';
 import { defaultPauseBelow } from '../src/core/settings.ts';
 import { FakeChain, FakeHead, nodeKey } from './fake.ts';
@@ -34,6 +35,9 @@ export class World {
   store!: Store;
   service!: Service;
   settings: ServiceSettings = { ...settings };
+  /** What the history takes out of a text, and what the service logged. */
+  redact = (value: string) => value;
+  readonly logged: string[] = [];
 
   constructor({ funds = [ada(150), ada(20)] } = {}) {
     for (const lovelace of funds) this.chain.fund(batcher.address, lovelace);
@@ -61,6 +65,8 @@ export class World {
       chain: this.chain,
       head: this.head,
       store,
+      history: new History(store, (value) => this.redact(value), () => this.chain.now),
+      log: (_level, event) => this.logged.push(event),
       script,
       batcher,
       settings: this.settings,

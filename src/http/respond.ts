@@ -11,13 +11,22 @@ export class HttpError extends Error {
   readonly status: number;
   readonly code: string;
   readonly headers: Record<string, string>;
+  /** Goes into `error` beside the code and the message. */
+  readonly details: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string, headers: Record<string, string> = {}) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    headers: Record<string, string> = {},
+    details: Record<string, unknown> = {},
+  ) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
     this.code = code;
     this.headers = headers;
+    this.details = details;
   }
 }
 
@@ -39,8 +48,9 @@ export function sendError(response: ServerResponse, error: unknown, log: (error:
   let status = 500;
   let code = 'INTERNAL';
   let message = 'Something went wrong on the batcher. Try again later.';
+  let details: Record<string, unknown> = {};
   if (error instanceof HttpError) {
-    ({ status, code, message } = error);
+    ({ status, code, message, details } = error);
     for (const [name, value] of Object.entries(error.headers)) response.setHeader(name, value);
   } else if (error instanceof BatcherError && Object.hasOwn(ERROR_STATUS, error.code)) {
     status = ERROR_STATUS[error.code];
@@ -49,7 +59,7 @@ export function sendError(response: ServerResponse, error: unknown, log: (error:
     log(error);
   }
   if (response.headersSent) response.destroy();
-  else sendJson(response, status, { error: { code, message } });
+  else sendJson(response, status, { error: { code, message, ...details } });
 }
 
 /** The one exception filter of the application. */

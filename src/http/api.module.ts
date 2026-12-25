@@ -20,6 +20,7 @@ import type { Observable } from 'rxjs';
 import type { BatcherCore } from '../ports.ts';
 import { BATCHER_CORE } from '../tokens.ts';
 import { AdminModule } from './admin-api.ts';
+import { ConsoleModule } from './console-api.ts';
 import { PlayersModule } from './players-api.ts';
 import { ErrorFilter, JSON_HEADERS } from './respond.ts';
 
@@ -56,7 +57,7 @@ class AnswerHeaders implements NestInterceptor {
 }
 
 @Module({
-  imports: [PlayersModule, AdminModule],
+  imports: [PlayersModule, AdminModule, ConsoleModule],
   controllers: [HealthController],
   providers: [
     { provide: APP_FILTER, useClass: ErrorFilter },

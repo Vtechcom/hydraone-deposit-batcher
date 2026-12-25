@@ -5,7 +5,7 @@
 import type { Batch, BatchKind, BatchRow, Cycle, CycleRow, Step, Text } from '../console/contract.ts';
 import type { HistoryReader, Page, BatchQuery, CycleFilter } from '../ports.ts';
 import { C } from './ledger.ts';
-import { text, type CycleTrace, type Recorder } from './record.ts';
+import { cutHex, text, type CycleTrace, type Recorder } from './record.ts';
 import type { Job, JobOrder, ListedJob, Store } from './store.ts';
 
 const SCHEMA = `
@@ -29,8 +29,6 @@ const KEEP_MS = 14 * 24 * 60 * 60 * 1000;
 /** Cycles with work, and apart from them the folded idle rows. */
 const KEEP_CYCLES = 20_000;
 const PRUNE_EVERY_MS = 60_000;
-/** A signed transaction is far longer than any hash or reference. */
-const LONG_HEX = /[0-9a-fA-F]{120,}/g;
 
 type Row = Record<string, string | number | bigint | null>;
 
@@ -95,7 +93,7 @@ export class History implements Recorder, HistoryReader {
     this.#prune();
   }
 
-  #clean = (value: string): string => this.#redact(value).replace(LONG_HEX, '[hex]');
+  #clean = (value: string): string => cutHex(this.#redact(value));
 
   #cleanText = ({ code, params, message }: Text): Text => ({
     code,

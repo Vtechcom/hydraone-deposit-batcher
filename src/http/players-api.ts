@@ -267,10 +267,11 @@ class PlayersController {
     {
       provide: LIMITS,
       inject: [CONFIG, CLOCK],
-      useFactory: ({ rateLimit }: Pick<Config, 'rateLimit'>, now: () => number): Limits => ({
-        byClient: createRateLimiter(rateLimit.ipPerMinute, now),
-        deposits: createRateLimiter(rateLimit.addressPerMinute, now),
-        withdrawals: createRateLimiter(rateLimit.addressPerMinute, now),
+      // The limits are read from the configuration each time: they may change while running.
+      useFactory: (config: Pick<Config, 'rateLimit'>, now: () => number): Limits => ({
+        byClient: createRateLimiter(() => config.rateLimit.ipPerMinute, now),
+        deposits: createRateLimiter(() => config.rateLimit.addressPerMinute, now),
+        withdrawals: createRateLimiter(() => config.rateLimit.addressPerMinute, now),
       }),
     },
   ],

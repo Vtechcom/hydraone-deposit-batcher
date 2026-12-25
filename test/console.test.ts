@@ -1,0 +1,380 @@
+// The console: what is stored against what the environment says, that no secret comes out of it,
+// who gets in, what may not be changed while batches are open, and that recording the cycles
+// never gets in the way of them.
+
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { createRedactor } from '../src/config.ts';
+import type { ConsoleBackend } from '../src/http/console-api.ts';
+import type { HttpError } from '../src/http/respond.ts';
+import { createConsoleAuth } from '../src/http/console-auth.ts';
+import { createApiServer } from '../src/http/server.ts';
+import type { Checks } from '../src/settings/check.ts';
+import { openSettingsDatabase, type StoredRow } from '../src/settings/database.ts';
+import { resolve } from '../src/settings/resolve.ts';
+import { createCipher } from '../src/settings/secrets.ts';
+import { Settings, type Restart } from '../src/settings/service.ts';
+import { headParams } from './fake.ts';
+import { ada, operator, params } from './support.ts';
+import { World } from './world.ts';
+
+const PASSWORD = 'a long test password';
+const ENV = {
+  CARDANO_NETWORK: 'preprod',
+  HYDRA_NODE_URL: 'wss://node.example.com',
+  HYDRA_NODE_TOKEN: 'env-node-token',
+  L1_API_URL: 'https://l1.example.com/api/v0',
+  L1_API_KEY: 'env-l1-key',
+  // The key `signer('batcher')` of the tests has.
+  BATCHER_SIGNING_KEY: createHash('sha256').update('test key batcher').digest('hex'),
+  OPERATOR_KEY_HASH: operator.keyHash,
+  DEPOSIT_FEE_LOVELACE: '1500000',
+  ADMIN_PASSWORD: PASSWORD,
+};
+const cipher = createCipher(ENV.BATCHER_SIGNING_KEY);
+const row = (name: string, value: string): StoredRow => ({ name, value, encrypted: false });
+const sealed = (name: string, value: string, by = cipher): StoredRow => ({
+  name,
+  value: by.seal(name, value),
+  encrypted: true,
+});
+
+let world: World | null = null;
+const closers: (() => void)[] = [];
+afterEach(() => {
+  for (const close of closers.splice(0)) close();
+  world?.dispose();
+  world = null;
+});
+
+describe('stored settings at start', () => {
+  const named = (rows: StoredRow[], env: Record<string, string> = ENV) => {
+    const resolved = resolve(env, rows, cipher);
+    return { config: resolved.config, warnings: resolved.warnings.map((w) => `${w.code} ${w.params['name'] ?? ''}`) };
+  };
+
+  it('come before the environment, which comes before the default', () => {
+    const { config, warnings } = named([row('DEPOSIT_FEE_LOVELACE', '2000000'), sealed('HYDRA_NODE_TOKEN', 'stored-token')]);
+    expect([config.depositFeeLovelace, config.hydra.token, config.l1.apiKey, config.maxDeposit, warnings]).toEqual([
+      2_000_000n,
+      'stored-token',
+      'env-l1-key',
+      ada(500),
+      [],
+    ]);
+    const ignored = named([row('DEPOSIT_FEE_LOVELACE', '2000000')], { ...ENV, SETTINGS_FROM_ENV: 'true' });
+    expect([ignored.config.depositFeeLovelace, ignored.warnings]).toEqual([1_500_000n, ['settings-from-env ']]);
+  });
+
+  it('are left out, with a warning, when they would stop the start or cannot be read', () => {
+    const wrong = named([row('WITHDRAWALS_PER_DAY', '0'), row('DEPOSIT_FEE_LOVELACE', '2000000')]);
+    expect([wrong.config.withdrawalsPerDay, wrong.config.depositFeeLovelace]).toEqual([10, 2_000_000n]);
+    expect(wrong.warnings).toEqual(['setting-ignored WITHDRAWALS_PER_DAY']);
+
+    // Half a group, sealed with another key, and moved to another name.
+    const other = createCipher('cd'.repeat(32));
+    const broken = named([
+      row('CONTROL_PLANE_KEY_ID', 'portal'),
+      sealed('HYDRA_NODE_TOKEN', 'stored-token', other),
+      { ...sealed('HYDRA_NODE_TOKEN', 'stored-token'), name: 'L1_API_KEY' },
+    ]);
+    expect([broken.config.controlPlane, broken.config.hydra.token, broken.config.l1.apiKey]).toEqual([
+      null,
+      'env-node-token',
+      'env-l1-key',
+    ]);
+    expect(broken.warnings).toEqual([
+      'setting-unreadable HYDRA_NODE_TOKEN',
+      'setting-unreadable L1_API_KEY',
+      'setting-ignored CONTROL_PLANE_KEY_ID',
+    ]);
+
+    // An address whose secret is gone must not get that of the environment.
+    const lost = named([sealed('L1_API_URL', 'https://elsewhere.example.com'), sealed('L1_API_KEY', 'k', other)]);
+    expect(lost.config.l1.url).toBe(ENV.L1_API_URL);
+    expect(lost.warnings).toEqual(['setting-unreadable L1_API_KEY', 'setting-without-secret L1_API_URL']);
+  });
+});
+
+/** What the tests read of an answer. */
+interface Answered {
+  applied?: string;
+  error?: { code: string; fields?: Record<string, string>; retryAfterSeconds?: number };
+}
+
+interface Console {
+  settings: Settings;
+  database: ReturnType<typeof openSettingsDatabase>;
+  backend: ConsoleBackend;
+  restarts: Restart[];
+  clock: { time: number };
+  send(path: string, options?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<{
+    status: number;
+    headers: Headers;
+    text: string;
+    body: Answered;
+  }>;
+  login(): Promise<string>;
+}
+
+/** The console over the service of `world`, served as the application serves it. */
+async function open(env: Record<string, string> = ENV, headId = () => world!.head.headId): Promise<Console> {
+  const resolved = resolve(env, [], cipher);
+  const { config } = resolved;
+  const redactor = createRedactor();
+  redactor.learn(config);
+  world!.redact = redactor.redact;
+  const database = openSettingsDatabase(join(world!.dir, 'batcher.db'), () => world!.chain.now);
+  closers.push(() => database.close());
+  const restarts: Restart[] = [];
+  const checks: Checks = {
+    head: async () => ({ ok: true, headId: headId(), text: { code: 'head-ok', params: {}, message: 'ok' } }),
+    l1: async () => ({ ok: true, text: { code: 'l1-ok', params: {}, message: 'ok' } }),
+  };
+  const settings = new Settings({
+    env,
+    database,
+    cipher,
+    config,
+    stored: resolved.stored,
+    core: world!.service,
+    checks,
+    redact: redactor.redact,
+    learn: redactor.learn,
+    restart: (restart) => restarts.push(restart),
+    warnings: [],
+  });
+  const clock = { time: Date.now() };
+  const backend: ConsoleBackend = {
+    password: PASSWORD,
+    core: world!.service,
+    settings,
+    auth: createConsoleAuth(() => clock.time),
+    page: new Map(),
+    version: '0.0.0',
+    startedAt: clock.time,
+    redact: redactor.redact,
+    warnings: () => [],
+  };
+  const server = await createApiServer({
+    core: world!.service,
+    config: { ...config, trustedProxyHeader: 'x-forwarded-for' },
+    registry: null,
+    logError: (error) => world!.logged.push(String(error)),
+    ...(config.admin && { console: backend }),
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  closers.push(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  let cookie = '';
+  const send: Console['send'] = async (path, { method = 'GET', body, headers = {} } = {}) => {
+    const response = await fetch(origin + path, {
+      method,
+      headers: { origin, ...(cookie && { cookie }), ...(body !== undefined && { 'content-type': 'application/json' }), ...headers },
+      ...(body !== undefined && { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    const parsed = (text ? JSON.parse(text) : {}) as Answered;
+    return { status: response.status, headers: response.headers, text, body: parsed };
+  };
+  return {
+    settings,
+    database,
+    backend,
+    restarts,
+    clock,
+    send,
+    async login() {
+      const answer = await send('/admin/api/login', { method: 'POST', body: { password: PASSWORD } });
+      cookie = answer.headers.getSetCookie()[0]!.split(';')[0]!;
+      return answer.headers.getSetCookie()[0]!;
+    },
+  };
+}
+
+describe('who gets in', () => {
+  it('nobody, without ADMIN_PASSWORD', async () => {
+    world = new World();
+    const { ADMIN_PASSWORD: _, ...env } = ENV;
+    const page = await open(env);
+    for (const path of ['/admin', '/admin/', '/admin/api/session']) {
+      expect((await page.send(path)).status, path).toBe(404);
+    }
+    expect((await page.send('/admin/api/login', { method: 'POST', body: { password: '' } })).status).toBe(404);
+  });
+
+  it('who has the password, from the page’s own origin; guessing locks the address', async () => {
+    world = new World();
+    const page = await open();
+    const guess = (password: string, from = '203.0.113.1', headers: Record<string, string> = {}) =>
+      page.send('/admin/api/login', {
+        method: 'POST',
+        body: { password },
+        headers: { 'x-forwarded-for': from, ...headers },
+      });
+    expect((await page.send('/admin/api/overview')).status).toBe(401);
+    expect((await guess(PASSWORD, undefined, { origin: 'https://elsewhere.example.com' })).status).toBe(403);
+    for (let i = 0; i < 4; i++) expect((await guess('wrong')).status).toBe(401);
+    expect((await guess('wrong')).body.error).toMatchObject({ code: 'LOCKED', retryAfterSeconds: 900 });
+    expect((await guess(PASSWORD)).status).toBe(429);
+    expect((await guess(PASSWORD, '203.0.113.2')).status).toBe(204);
+    page.clock.time += 15 * 60 * 1000;
+    expect((await guess(PASSWORD)).status).toBe(204);
+
+    const cookie = await page.login();
+    expect(cookie).toContain('Path=/admin; Max-Age=43200; HttpOnly; Secure; SameSite=Strict');
+    const overview = await page.send('/admin/api/overview');
+    expect([overview.status, overview.headers.get('cache-control')]).toEqual([200, 'no-store']);
+    expect(overview.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(overview.headers.get('access-control-allow-origin')).toBeNull();
+    page.clock.time += 12 * 60 * 60 * 1000;
+    expect((await page.send('/admin/api/session')).status).toBe(401);
+  });
+});
+
+describe('a secret', () => {
+  const NODE = 'fresh-node-secret';
+  const KEY = 'fresh-l1-secret';
+
+  it('is written and never read back: not by the API, the database or the log', async () => {
+    const said: string[] = [];
+    for (const level of ['log', 'warn', 'error'] as const) {
+      const spy = vi.spyOn(console, level).mockImplementation((...args) => void said.push(args.join(' ')));
+      closers.push(() => spy.mockRestore());
+    }
+    world = new World();
+    await world.ready();
+    const page = await open();
+    await page.login();
+
+    // It goes to a new address only when it is given with it.
+    const alone = await page.send('/admin/api/settings', {
+      method: 'PUT',
+      body: { changes: { HYDRA_NODE_URL: 'wss://elsewhere.example.com' } },
+    });
+    expect([alone.status, Object.keys(alone.body.error!.fields!)]).toEqual([400, ['HYDRA_NODE_TOKEN']]);
+
+    const saved = await page.send('/admin/api/settings', {
+      method: 'PUT',
+      body: { changes: { HYDRA_NODE_TOKEN: NODE, L1_API_KEY: KEY } },
+    });
+    expect(saved.body).toEqual({ applied: 'restart' });
+
+    // What an error of the chain says is recorded with the secrets taken out.
+    world.redact = createRedactorOf(NODE, KEY);
+    world.restart();
+    world.chain.utxos = async () => {
+      throw new Error(`refused ${KEY} and ${'ab'.repeat(100)}`);
+    };
+    await world.service.pass();
+    const failed = world.service.history.cycles('error', undefined, 1).items[0]!;
+    const note = world.service.history.cycle(failed.id)!.steps[0]!.notes[0]!.message;
+    expect(note).toBe('refused [redacted] and [hex]');
+
+    const answers = await Promise.all(
+      ['settings', 'settings/changes', 'overview', 'cycles', `cycles/${failed.id}`].map((path) =>
+        page.send(`/admin/api/${path}`),
+      ),
+    );
+    const database = readdirSync(world.dir)
+      .filter((name) => name.startsWith('batcher.db'))
+      .map((name) => readFileSync(join(world!.dir, name), 'latin1'));
+    for (const secret of [NODE, KEY, ENV.BATCHER_SIGNING_KEY, PASSWORD]) {
+      for (const text of [...answers.map((a) => a.text), saved.text, ...database, ...said, ...world.logged]) {
+        expect(text).not.toContain(secret);
+      }
+    }
+    // The next start reads them back.
+    expect(resolve(ENV, page.database.rows(), cipher).config.hydra.token).toBe(NODE);
+  });
+
+  const createRedactorOf = (...secrets: string[]) => (text: string) =>
+    secrets.reduce((out, secret) => out.replaceAll(secret, '[redacted]'), text);
+});
+
+describe('another head', () => {
+  it('is refused while batches are open, also one the running cycle is about to make', async () => {
+    world = new World();
+    await world.ready();
+    let head = 'cd'.repeat(28);
+    const page = await open(ENV, () => head);
+    const move = { HYDRA_NODE_URL: 'wss://other.example.com', HYDRA_NODE_TOKEN: 'other-token' };
+    await world.waiting([world.join(1)]);
+
+    // The save waits for the cycle under way, and sees the batch it made.
+    const cycle = world.service.pass();
+    await expect(page.settings.save(move)).rejects.toMatchObject({ status: 409, code: 'BATCHES_OPEN' });
+    await cycle;
+    const [job] = world.jobs('deposit');
+    const refused = await page.settings.save(move).catch((error: HttpError) => error.details['batches']);
+    expect(refused).toMatchObject([{ txId: job!.txId, kind: 'deposit', state: 'open' }]);
+    expect([page.database.rows(), page.restarts]).toEqual([[], []]);
+
+    // The same head at another address is no other head.
+    head = world.head.headId;
+    expect(await page.settings.save(move)).toEqual({ applied: 'restart' });
+    page.restarts[0]!.undo();
+    expect(page.database.rows()).toEqual([]);
+  });
+});
+
+describe('the record of the cycles', () => {
+  it('never gets in the way of them, and says that it fails once', async () => {
+    world = new World();
+    await world.ready();
+    const fail = () => {
+      throw new Error('disk full');
+    };
+    Object.assign(world.service.history, { finished: fail, batch: fail });
+    const [id] = await world.waiting([world.join(1)]);
+    await world.run(1);
+    await world.settleBatch(world.jobs('deposit')[0]!.txId);
+    expect(await world.status(id!)).toBe('done');
+    expect(world.logged.filter((event) => event === 'record-failed')).toHaveLength(1);
+  });
+
+  it('folds idle cycles into one row, and says why nothing was done', async () => {
+    world = new World();
+    await world.ready();
+    // Past the five minutes after which the wallet is read again while nothing is going on.
+    await world.run(20, 30);
+    const [idle] = world.service.history.cycles('all', undefined, 1).items;
+    expect(idle).toMatchObject({ outcome: 'idle', did: [] });
+    expect(idle!.repeated).toBeGreaterThan(15);
+    const reasons = () =>
+      world!.service.history
+        .cycle(world!.service.history.lastCycle()!.id)!
+        .steps.map((step) => [step.name, step.notes[0]!.code]);
+    expect(reasons()).toContainEqual(['deposit', 'no-deposits']);
+
+    world.head.ledger = { ...headParams, priceMem: params.priceMem };
+    world.service.onHeadEvent({ tag: 'Changed' });
+    await world.run(1);
+    for (const step of ['withdraw-head', 'collateral', 'deposit']) {
+      expect(reasons()).toContainEqual([step, 'head-fees']);
+    }
+  });
+
+  it('keeps the fee a player signed when the published one goes up', async () => {
+    world = new World();
+    await world.ready();
+    const who = world.join(1);
+    const built = await world.service.buildDeposit({ address: who.wallet, amount: ada(5) });
+    await world.service.betweenCycles(() => (world!.settings.depositFee = ada(2.5)));
+    await world.service.submit({ txId: built.txId, txCbor: who.sign(built.txCbor) });
+    world.chain.mine();
+    await world.run(1);
+    expect(await world.status(built.txId)).toBe('batched');
+    const job = world.service.history.batchByTx(world.jobs('deposit')[0]!.txId)!;
+    expect(job.transfers).toMatchObject([{ fee: String(ada(1.5)), status: 'batched' }]);
+    expect(job.events.map((e) => e.text.code)).toEqual(['batch-sent', 'batch-in-block']);
+  });
+});
+

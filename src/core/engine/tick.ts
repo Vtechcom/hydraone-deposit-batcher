@@ -106,7 +106,7 @@ async function readMoney(engine: Engine, world: World): Promise<boolean> {
   if (!fresh(engine, engine.read.wallet, busy ? 0 : WALLET_IDLE_MS)) {
     engine.read.wallet = { at: engine.now(), value: await engine.chain.utxos(engine.batcher.address) };
     engine.trace.why('money-read', 'read the fee wallet');
-  } else engine.trace.why('money-cached', 'nothing is going on: the fee wallet is read every five minutes');
+  } else engine.trace.why('money-read', 'nothing is going on: the fee wallet is read every five minutes');
   world.wallet = engine.read.wallet!.value;
   const keyHash = world.head.nodeKeyHash;
   const node = engine.read.nodeWallet;
@@ -229,6 +229,13 @@ function survey(engine: Engine, world: World): void {
         : node < settings.nodeWalletWarnBelow
           ? `the node's wallet holds ${node} lovelace, under ${settings.nodeWalletWarnBelow}`
           : null,
+    node === undefined
+      ? {}
+      : {
+          free: String(node),
+          pauseBelow: String(settings.nodeWalletPauseBelow),
+          warnBelow: String(settings.nodeWalletWarnBelow),
+        },
   );
   warn(
     engine,
@@ -250,6 +257,7 @@ function survey(engine: Engine, world: World): void {
       : free < settings.warnBelow
         ? `the fee wallet has ${free} lovelace free, under ${settings.warnBelow}`
         : null,
+    { free: String(free), pauseBelow: String(settings.pauseBelow), warnBelow: String(settings.warnBelow) },
   );
   if (world.snapshot) {
     const held = world.snapshot.some((u) => u.address === engine.batcher.address && !u.hasAssets && !u.datum);
