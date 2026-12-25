@@ -4,6 +4,7 @@
 
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
+import { request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +14,7 @@ import type { ConsoleBackend } from '../src/http/console-api.ts';
 import type { HttpError } from '../src/http/respond.ts';
 import { createConsoleAuth, knownClients } from '../src/http/console-auth.ts';
 import { createApiServer } from '../src/http/server.ts';
-import type { Checks } from '../src/settings/check.ts';
+import { checks, type Checks } from '../src/settings/check.ts';
 import { openSettingsDatabase, type StoredRow } from '../src/settings/database.ts';
 import { headLeftOut, resolve } from '../src/settings/resolve.ts';
 import { createCipher } from '../src/settings/secrets.ts';
@@ -21,6 +22,7 @@ import { Settings, type Restart } from '../src/settings/service.ts';
 import { parseWalletAddress } from '../src/core/address.ts';
 import type { ChainApi } from '../src/core/chain/api.ts';
 import { depositDatum, hydraDepositDatum } from '../src/core/contract.ts';
+import { msToSlot } from '../src/core/ledger.ts';
 import { encodeDataHex, type PlutusValue } from '../src/core/plutus.ts';
 import { Store } from '../src/core/store.ts';
 import { headParams, HYDRA } from './fake.ts';
@@ -117,6 +119,7 @@ interface Answered {
 }
 
 interface Console {
+  url: string;
   settings: Settings;
   database: ReturnType<typeof openSettingsDatabase>;
   backend: ConsoleBackend;
@@ -141,7 +144,7 @@ async function open(env: Record<string, string> = ENV, headId = () => world!.hea
   const database = openSettingsDatabase(join(world!.dir, 'batcher.db'), () => world!.chain.now);
   closers.push(() => database.close());
   const restarts: Restart[] = [];
-  const checks: Checks = {
+  const stubbed: Checks = {
     head: async () => ({ ok: true, headId: headId(), text: { code: 'head-ok', params: {}, message: 'ok' } }),
     l1: async () => ({ ok: true, text: { code: 'l1-ok', params: {}, message: 'ok' } }),
   };
@@ -152,7 +155,7 @@ async function open(env: Record<string, string> = ENV, headId = () => world!.hea
     config,
     stored: resolved.stored,
     core: world!.service,
-    checks,
+    checks: stubbed,
     redact: redactor.redact,
     learn: redactor.learn,
     restart: (restart) => restarts.push(restart),
@@ -195,6 +198,7 @@ async function open(env: Record<string, string> = ENV, headId = () => world!.hea
     return { status: response.status, headers: response.headers, text, body: parsed };
   };
   return {
+    url: origin,
     settings,
     database,
     backend,
@@ -246,6 +250,47 @@ describe('who gets in', () => {
     expect(overview.headers.get('access-control-allow-origin')).toBeNull();
     page.clock.time += 12 * 60 * 60 * 1000;
     expect((await page.send('/admin/api/session')).status).toBe(401);
+  });
+});
+
+describe('the origin of a write', () => {
+  it('is the page’s own, over HTTPS but for this machine', async () => {
+    world = new World();
+    const page = await open();
+    const statusOf = (origin: string) =>
+      new Promise<number>((done, failed) => {
+        const headers = { host: 'batcher.example.com', origin, 'content-type': 'application/json' };
+        request(`${page.url}/admin/api/login`, { method: 'POST', headers }, (answer) => {
+          answer.resume();
+          done(answer.statusCode!);
+        })
+          .on('error', failed)
+          .end(JSON.stringify({ password: 'wrong' }));
+      });
+    expect([await statusOf('http://batcher.example.com'), await statusOf('https://batcher.example.com')]).toEqual([403, 401]);
+  });
+});
+
+describe('the test of the L1 API', () => {
+  it('refuses one whose latest block is not of preprod’s time', async () => {
+    const answer = (body: unknown) => Promise.resolve(new Response(JSON.stringify(body)));
+    const names = {
+      ...{ min_fee_a: 'minFeeA', min_fee_b: 'minFeeB', max_tx_size: 'maxTxSize', max_tx_ex_mem: 'maxTxExMem' },
+      ...{ max_tx_ex_steps: 'maxTxExSteps', price_mem: 'priceMem', price_step: 'priceStep' },
+      ...{ coins_per_utxo_size: 'coinsPerUtxoByte', collateral_percent: 'collateralPercent' },
+      ...{ max_collateral_inputs: 'maxCollateralInputs', min_fee_ref_script_cost_per_byte: 'refScriptFeePerByte' },
+      protocol_major_ver: 'protocolMajor',
+    };
+    const parameters = {
+      ...Object.fromEntries(Object.entries(names).map(([theirs, ours]) => [theirs, params[ours as keyof typeof params]])),
+      cost_models_raw: { PlutusV3: params.costModelV3 },
+    };
+    let slot = msToSlot(Date.now()) - 30;
+    vi.stubGlobal('fetch', (url: string) => answer(url.endsWith('/parameters') ? parameters : { slot }));
+    closers.push(() => vi.unstubAllGlobals());
+    expect((await checks.l1('https://l1.example.com', 'key')).ok).toBe(true);
+    slot += 60_000_000;
+    expect((await checks.l1('https://l1.example.com', 'key')).text.code).toBe('l1-failed');
   });
 });
 

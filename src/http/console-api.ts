@@ -25,7 +25,7 @@ import { ApiExcludeController } from '@nestjs/swagger';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import type { BatchKind, Overview, Text } from '../console/contract.ts';
-import type { Config } from '../config.ts';
+import { isLoopback, type Config } from '../config.ts';
 import { cutHex, text } from '../core/record.ts';
 import type { ConsoleCore, OperatorWarning, WalletState } from '../ports.ts';
 import type { Settings } from '../settings/service.ts';
@@ -108,11 +108,13 @@ class ConsoleGuard implements CanActivate {
     if (!this.backend) throw notFound();
     const request = context.switchToHttp().getRequest<Request>();
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      // The host of the page is the host asked for: a proxy in front passes it on. The scheme is
-      // not compared, since TLS ends at the proxy.
+      // The host of the page is the host asked for: a proxy in front passes it on. TLS ends at
+      // the proxy, so the scheme of the request says nothing: the page's own must be `https`, or
+      // the password would have crossed the network in the clear.
       const { origin, host } = request.headers;
-      if (!origin || !URL.canParse(origin) || new URL(origin).host !== host) {
-        throw new HttpError(403, 'FORBIDDEN', 'The request does not come from the console’s page.');
+      const page = origin && URL.canParse(origin) ? new URL(origin) : null;
+      if (!page || page.host !== host || (page.protocol !== 'https:' && !isLoopback(page.hostname))) {
+        throw new HttpError(403, 'FORBIDDEN', 'The request does not come from the console’s page over HTTPS.');
       }
     }
     if (this.reflector.get<boolean>(PUBLIC, context.getHandler())) return true;
