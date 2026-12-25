@@ -3,7 +3,15 @@
 // and the application is then made again from what is stored (host.ts).
 
 import type { Change, Check, Setting, SettingGroup, Text } from '../console/contract.ts';
-import { ConfigError, loadConfig, readFile, webOrigin, type Config, type ReadSecretFile } from '../config.ts';
+import {
+  ConfigError,
+  createRedactor,
+  loadConfig,
+  readFile,
+  webOrigin,
+  type Config,
+  type ReadSecretFile,
+} from '../config.ts';
 import { MAX_FEE } from '../core/settings.ts';
 import { HttpError, unavailable } from '../http/respond.ts';
 import type { ConsoleCore, Page } from '../ports.ts';
@@ -41,7 +49,7 @@ export interface SettingsDeps {
   core: ConsoleCore;
   checks: Checks;
   redact: (text: string) => string;
-  /** Before new secrets are used, so that none reaches a log. */
+  /** As new secrets are saved, so that none reaches a log. */
   learn: (config: Config) => void;
   restart: (restart: Restart) => void;
   /** What the start left out; an entry goes when its setting is saved again. */
@@ -214,8 +222,12 @@ export class Settings {
   }
 
   async #check(candidate: Config): Promise<{ head: HeadCheck; l1: Check }> {
-    const { checks, learn, redact } = this.#deps;
-    learn(candidate);
+    const { checks, redact } = this.#deps;
+    // Only over what this try says: a value typed to be tried must not blank that word in every
+    // log and record afterwards.
+    const tried = createRedactor();
+    tried.learn(candidate);
+    const hide = (value: string) => tried.redact(redact(value));
     const [head, l1] = await Promise.all([
       checks.head(candidate.hydra.url, candidate.hydra.token),
       checks.l1(candidate.l1.url, candidate.l1.apiKey),
@@ -224,9 +236,9 @@ export class Settings {
       ...check,
       text: {
         ...check.text,
-        message: redact(check.text.message),
+        message: hide(check.text.message),
         params: Object.fromEntries(
-          Object.entries(check.text.params).map(([k, v]) => [k, typeof v === 'string' ? redact(v) : v]),
+          Object.entries(check.text.params).map(([k, v]) => [k, typeof v === 'string' ? hide(v) : v]),
         ),
       },
     });
@@ -278,6 +290,7 @@ export class Settings {
     // Between two cycles: none starts or ends while this is decided and written.
     await core.betweenCycles(() => {
       if (plan.headChanged) this.#refuseOtherHead(headId);
+      this.#deps.learn(candidate);
       const before = new Map(database.rows().map((row) => [row.name, row]));
       database.write(rows, history);
       if (!plan.connectionChanged) {
