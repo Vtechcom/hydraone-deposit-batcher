@@ -259,10 +259,7 @@ const CODES: Record<string, Sentence[]> = {
     ],
     ["The node's wallet holds {free:ada}, under {warnBelow:ada}", 'Ví của node còn {free:ada}, dưới mức {warnBelow:ada}'],
   ],
-  head: [
-    ['The head is {status:head}', 'Head đang ở trạng thái {status:head}'],
-    ['The node is not in sync with the chain ({synced})', 'Node chưa đồng bộ với chain ({synced})'],
-  ],
+  head: one('The head is {status:head}', 'Head đang ở trạng thái {status:head}'),
   clock: one(
     "This machine's clock and the chain differ by {seconds} seconds; set the clock",
     'Đồng hồ máy lệch với chain {seconds} giây; hãy chỉnh lại đồng hồ',

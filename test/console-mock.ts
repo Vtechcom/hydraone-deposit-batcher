@@ -283,7 +283,7 @@ const groups: SettingGroup[] = [
     settings: [
       setting('HYDRA_NODE_URL', 'url', 'restart', 'wss://head.example.com:4001'),
       setting('HYDRA_NODE_TOKEN', 'secret', 'restart', null, stored(null, 30)),
-      setting('L1_API_URL', 'url', 'restart', 'https://l1.example.com/api/v0'),
+      setting('L1_API_URL', 'url', 'restart', 'https://***@l1.example.com/api/v0'),
       setting('L1_API_KEY', 'secret', 'restart', null),
       setting('CONTROL_PLANE_KEY_ID', 'text', 'restart', 'control-plane'),
       setting('CONTROL_PLANE_SECRET', 'secret', 'restart', null),

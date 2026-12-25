@@ -199,6 +199,10 @@ const STRINGS = {
   'st.changedAt': ['changed {time}', 'đổi lúc {time}'],
   'st.newValue': ['New value for {name}', 'Giá trị mới: {name}'],
   'st.secretHint': ['Write only. Leave empty to keep the current one.', 'Chỉ ghi, không hiện lại. Để trống thì giữ nguyên.'],
+  'st.maskedHint': [
+    'Part of this address is hidden. Leave empty to keep it, or type the whole new address.',
+    'Một phần địa chỉ đang được che. Để trống thì giữ nguyên, hoặc nhập đầy đủ địa chỉ mới.',
+  ],
   'st.reset': ['Back to the environment', 'Trả về giá trị của môi trường'],
   'st.resetPending': ['Saving goes back to {value}.', 'Khi lưu sẽ trở về {value}.'],
   'st.resetSecret': ["Saving goes back to the environment's value.", 'Khi lưu sẽ dùng lại giá trị của môi trường.'],

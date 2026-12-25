@@ -48,9 +48,12 @@ function shown(setting: Pick<Setting, 'type'>, value: string | null): string {
 const unitOf = (setting: Setting, draft: Draft | 'reset' | undefined): Unit =>
   draft && draft !== 'reset' ? draft.unit : bestUnit(Number(setting.value ?? 0));
 
+/** An address the service shows without what it may carry: it cannot be sent back as it reads. */
+const masked = (setting: Setting): boolean => setting.type === 'url' && (setting.value?.includes('***') ?? false);
+
 /** The field's text when nothing has been typed. */
 function current(setting: Setting, unit: Unit): string {
-  if (setting.type === 'secret' || setting.value === null) return '';
+  if (setting.type === 'secret' || setting.value === null || masked(setting)) return '';
   if (setting.type === 'lovelace') return adaField(setting.value);
   if (setting.type === 'seconds') return durationField(Number(setting.value), unit);
   return setting.value;
@@ -66,6 +69,7 @@ function pending(setting: Setting): Pending {
   if (setting.type === 'secret') return draft.text === '' ? null : { value: draft.text };
   if (setting.type === 'url' || setting.type === 'text') {
     const value = draft.text.trim();
+    if (masked(setting) && !value) return null;
     return value === (setting.value ?? '') ? null : { value };
   }
   let value: string;
@@ -141,7 +145,7 @@ function row(group: SettingGroup, setting: Setting): HTMLElement {
   const error = next && 'problem' in next ? next.problem : serverErrors.get(setting.name);
   const id = `f-${setting.name}`;
   const typed = draft && draft !== 'reset' ? draft.text : null;
-  const help = [secret ? t('st.secretHint') : range(setting)].filter(Boolean).join(' ');
+  const help = secret ? t('st.secretHint') : masked(setting) ? t('st.maskedHint') : (range(setting) ?? '');
 
   return h(
     'div',
