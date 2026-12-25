@@ -21,6 +21,10 @@ export interface SettingsDatabase {
   changes(before: number | undefined, limit: number): { items: Change[]; next: number | null };
   /** When each name was last changed. */
   changedAt(): Map<string, number>;
+  /** Whether this hash of a client's address was remembered after `since`. */
+  knows(hash: string, since: number): boolean;
+  /** Remembers it, and forgets those older than `since` and beyond the newest `keep`. */
+  remember(hash: string, since: number, keep: number): void;
   close(): void;
 }
 
@@ -29,6 +33,7 @@ CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS setting_changes (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, name TEXT NOT NULL, old TEXT, new TEXT,
   secret INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS known_clients (hash TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);
 `;
 
 type Row = Record<string, string | number | bigint | null>;
@@ -87,6 +92,15 @@ export function openSettingsDatabase(path: string, now: () => number = Date.now)
           Number(r['at']),
         ]),
       ),
+    knows: (hash, since) =>
+      db.prepare('SELECT 1 FROM known_clients WHERE hash = ? AND seen_at > ?').get(hash, since) !== undefined,
+    remember(hash, since, keep) {
+      db.prepare('INSERT OR REPLACE INTO known_clients (hash, seen_at) VALUES (?, ?)').run(hash, now());
+      db.prepare('DELETE FROM known_clients WHERE seen_at <= ?').run(since);
+      db.prepare(
+        'DELETE FROM known_clients WHERE hash NOT IN (SELECT hash FROM known_clients ORDER BY seen_at DESC, hash LIMIT ?)',
+      ).run(keep);
+    },
     close: () => db.close(),
   };
 }

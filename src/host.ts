@@ -12,8 +12,9 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.ts';
 import { createRedactor, startNotices, readFile, type Redactor } from './config.ts';
 import type { Text } from './console/contract.ts';
+import { loadSigner } from './core/keys.ts';
 import { text } from './core/record.ts';
-import { createConsoleAuth } from './http/console-auth.ts';
+import { createConsoleAuth, knownClients } from './http/console-auth.ts';
 import { JSON_HEADERS, sendError, sendJson, unavailable } from './http/respond.ts';
 import { createApp } from './http/server.ts';
 import type { BatcherCore } from './ports.ts';
@@ -56,12 +57,17 @@ interface Generation {
   idle: (() => void) | null;
 }
 
-/** The key the stored secrets are sealed with; null when there is none that loads. */
-function cipherOf(env: Env): Cipher | null {
+/**
+ * What is made from the signing key: what seals the stored secrets, and the key the addresses
+ * that signed in are hashed with. Null when there is no key that loads.
+ */
+function fromSigningKey(env: Env): { cipher: Cipher; clientsKey: Buffer } | null {
   try {
     const file = env['BATCHER_SIGNING_KEY_FILE']?.trim();
     const key = env['BATCHER_SIGNING_KEY']?.trim() || (file ? readFile(file).trim() : '');
-    return key ? createCipher(key) : null;
+    if (!key) return null;
+    const clientsKey = loadSigner(key, 'BATCHER_SIGNING_KEY').derive('console known clients');
+    return { cipher: createCipher(key), clientsKey };
   } catch {
     // `loadConfig` says what is wrong with it.
     return null;
@@ -80,8 +86,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const dataDir = env['DATA_DIR']?.trim() || './data';
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const database = openSettingsDatabase(join(dataDir, 'batcher.db'));
-  const cipher = cipherOf(env);
-  const auth = createConsoleAuth();
+  const keys = fromSigningKey(env);
+  const cipher = keys?.cipher ?? null;
+  const auth = createConsoleAuth(Date.now, keys && knownClients(database, keys.clientsKey));
 
   let current: Generation | null = null;
   let stopping = false;

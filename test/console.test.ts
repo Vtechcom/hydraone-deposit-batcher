@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRedactor } from '../src/config.ts';
 import type { ConsoleBackend } from '../src/http/console-api.ts';
 import type { HttpError } from '../src/http/respond.ts';
-import { createConsoleAuth } from '../src/http/console-auth.ts';
+import { createConsoleAuth, knownClients } from '../src/http/console-auth.ts';
 import { createApiServer } from '../src/http/server.ts';
 import type { Checks } from '../src/settings/check.ts';
 import { openSettingsDatabase, type StoredRow } from '../src/settings/database.ts';
@@ -454,5 +454,35 @@ describe('whoever takes over the console', () => {
     expect(world.store.debts()).toEqual([]);
     expect(real.balance(thief.wallet)).toBe(ada(10));
     expect([...engine.warnings.values()].map((w) => w.textCode)).toContain('fee-doubted');
+  });
+});
+
+describe('a flood of guesses from many addresses', () => {
+  it('does not lock out an address that signed in before, also after a restart', () => {
+    world = new World();
+    let time = Date.now();
+    const database = openSettingsDatabase(join(world.dir, 'batcher.db'), () => time);
+    closers.push(() => database.close());
+    const known = () => knownClients(database, Buffer.alloc(32, 1), () => time);
+    createConsoleAuth(() => time, known()).login(PASSWORD, PASSWORD, '203.0.113.1');
+
+    const auth = createConsoleAuth(() => time, known());
+    const refused = (client: string, password = 'wrong') => {
+      try {
+        auth.login(password, PASSWORD, client);
+        return 'in';
+      } catch (error) {
+        return (error as HttpError).code;
+      }
+    };
+    for (let i = 0; i < 1000; i++) expect(refused(`198.51.${i >> 8}.${i & 255}`)).toBe('WRONG_PASSWORD');
+    expect(refused('192.0.2.7', PASSWORD)).toBe('LOCKED');
+    expect(refused('203.0.113.1', PASSWORD)).toBe('in');
+    // Its own limit stays.
+    for (let i = 0; i < 4; i++) refused('203.0.113.1');
+    expect(refused('203.0.113.1')).toBe('LOCKED');
+    time += 91 * 24 * 60 * 60 * 1000;
+    expect(known().has('203.0.113.1')).toBe(false);
+    expect(database.rows()).toEqual([]);
   });
 });

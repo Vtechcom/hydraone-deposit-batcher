@@ -1,8 +1,10 @@
 // Who may use the console (spec §5): one password, a session of twelve hours, and a lock on an
 // address that guesses. Both live in the memory of the process, so that they hold over a restart
 // of the application for new settings, and end with the process, as when the password changes.
+// Which addresses signed in before is kept in the database, so that a flood of guesses from
+// elsewhere cannot lock the operator out.
 
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { HttpError } from './respond.ts';
 
 export const SESSION_MS = 12 * 60 * 60 * 1000;
@@ -10,12 +12,48 @@ const WINDOW_MS = 15 * 60 * 1000;
 const LOCK_MS = 15 * 60 * 1000;
 /** Wrong passwords of one address in the window that lock it. */
 const TRIES = 5;
-/** And of all addresses together. */
-const TRIES_OF_ALL = 50;
+/** And of all addresses together, for those that never signed in. */
+const TRIES_OF_ALL = 1000;
+const KNOWN_MS = 90 * 24 * 60 * 60 * 1000;
+const KNOWN_ADDRESSES = 1000;
 const MAX_SESSIONS = 100;
 const MAX_ADDRESSES = 10_000;
 
 const digest = (value: string) => createHash('sha256').update(value).digest();
+
+/** The addresses that signed in before. */
+export interface KnownClients {
+  has(client: string): boolean;
+  add(client: string): void;
+}
+
+/**
+ * Kept as a keyed hash, so that the database names no address. A database that fails only takes
+ * the exemption away: it never keeps anybody from signing in.
+ */
+export function knownClients(
+  database: { knows(hash: string, since: number): boolean; remember(hash: string, since: number, keep: number): void },
+  key: Buffer,
+  now: () => number = Date.now,
+): KnownClients {
+  const hash = (client: string) => createHmac('sha256', key).update(client).digest('base64url');
+  return {
+    has(client) {
+      try {
+        return database.knows(hash(client), now() - KNOWN_MS);
+      } catch {
+        return false;
+      }
+    },
+    add(client) {
+      try {
+        database.remember(hash(client), now() - KNOWN_MS, KNOWN_ADDRESSES);
+      } catch (error) {
+        console.warn(`The address that signed in could not be remembered: ${(error as Error).message}`);
+      }
+    },
+  };
+}
 
 export interface ConsoleAuth {
   /** The token of a new session; throws `WRONG_PASSWORD` or `LOCKED`. */
@@ -36,7 +74,7 @@ const locked = (ms: number) => {
   );
 };
 
-export function createConsoleAuth(now: () => number = Date.now): ConsoleAuth {
+export function createConsoleAuth(now: () => number = Date.now, known: KnownClients | null = null): ConsoleAuth {
   const sessions = new Map<string, number>();
   const failures = new Map<string, { at: number[]; lockedUntil: number }>();
   let all: number[] = [];
@@ -50,7 +88,7 @@ export function createConsoleAuth(now: () => number = Date.now): ConsoleAuth {
       const mine = failures.get(client);
       if (mine && mine.lockedUntil > time) throw locked(mine.lockedUntil - time);
       all = recent(all, time);
-      if (all.length >= TRIES_OF_ALL) throw locked(all[0]! + WINDOW_MS - time);
+      if (all.length >= TRIES_OF_ALL && !known?.has(client)) throw locked(all[0]! + WINDOW_MS - time);
 
       // Digests, so that neither the length nor the place of the first difference takes time.
       if (!timingSafeEqual(digest(given), digest(password))) {
@@ -64,6 +102,7 @@ export function createConsoleAuth(now: () => number = Date.now): ConsoleAuth {
       }
 
       failures.delete(client);
+      known?.add(client);
       for (const [hash, expiresAt] of sessions) if (expiresAt <= time) sessions.delete(hash);
       if (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value!);
       const token = randomBytes(32).toString('base64url');
