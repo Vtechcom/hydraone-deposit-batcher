@@ -40,8 +40,8 @@ export interface TxSpec {
   /** Transaction metadata: label to a list of byte strings and integers. */
   metadata?: { label: number; entries: (Uint8Array | number)[][] };
   params: ProtocolParams;
-  /** Inside a head, where fees are zero. */
-  zeroFee?: boolean;
+  /** A transaction of a head: its fee is 0 whatever the parameters say (head/fees.ts). */
+  inHead?: boolean;
 }
 
 export interface BuiltTx {
@@ -179,7 +179,7 @@ export function build(spec: TxSpec): BuiltTx {
   const witnessBytes = spec.signatures * WITNESS_BYTES + (spec.signatures ? WITNESS_SET_BYTES : 0);
 
   let units = new Map<number, ExUnits>();
-  let fee = spec.zeroFee ? 0n : 500_000n;
+  let fee = spec.inHead ? 0n : 500_000n;
   let draft: Draft | undefined;
   for (let round = 0; round < 8; round++) {
     draft = assemble(spec, inputs, fee, changeFor(fee), units);
@@ -190,13 +190,13 @@ export function build(spec: TxSpec): BuiltTx {
       steps: 0,
     });
     const size = draft.cbor.length / 2 + witnessBytes;
-    const needed = spec.zeroFee
+    const needed = spec.inHead
       ? 0n
       : BigInt(p.minFeeA) * BigInt(size) +
         BigInt(p.minFeeB) +
         BigInt(Math.ceil(used.mem * p.priceMem + used.steps * p.priceStep)) +
         refFee;
-    const settled = sameUnits(units, spent) && (spec.zeroFee || (fee >= needed && fee - needed <= 100n));
+    const settled = sameUnits(units, spent) && (spec.inHead || (fee >= needed && fee - needed <= 100n));
     if (settled) {
       if (size > p.maxTxSize) throw new TxTooLarge(`${size} bytes of ${p.maxTxSize}`);
       if (used.mem > p.maxTxExMem || used.steps > p.maxTxExSteps) {
@@ -210,7 +210,7 @@ export function build(spec: TxSpec): BuiltTx {
     }
     units = spent;
     // A few lovelace over the minimum cover how the ledger rounds.
-    fee = spec.zeroFee ? 0n : needed + 20n;
+    fee = spec.inHead ? 0n : needed + 20n;
   }
   throw new Error('the fee did not settle');
 }

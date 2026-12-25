@@ -9,7 +9,7 @@ import { readHydraDeposit, type Commit } from '../src/core/contract.ts';
 import { enterpriseAddress } from '../src/core/address.ts';
 import { evaluate } from '../src/core/evaluate.ts';
 import type { HeadApi, HeadEvent, HeadState } from '../src/core/head/api.ts';
-import { C, minAda, msToSlot, refOf, sortInputs, type ProtocolParams, type Utxo } from '../src/core/ledger.ts';
+import { C, minAda, msToSlot, refOf, sortInputs, txOutput, type ProtocolParams, type Utxo } from '../src/core/ledger.ts';
 import { toHex } from '../src/core/plutus.ts';
 import { b0, params as preprod, script, signer, txHash } from './support.ts';
 
@@ -53,6 +53,7 @@ function parse(cbor: string): Parsed {
       address: o.address().to_bech32(),
       lovelace: BigInt(o.amount().coin().to_str()),
       hasAssets: o.amount().multiasset() !== undefined,
+      ...(o.amount().multiasset() && { assets: assetsOf(o.amount()) }),
       ...(datum && { datum }),
       ...(ref && { refScript: toHex(ref.bytes()), refScriptHash: ref.hash().to_hex() }),
     };
@@ -103,6 +104,22 @@ function parse(cbor: string): Parsed {
   };
 }
 
+function assetsOf(value: ReturnType<ReturnType<typeof C.TransactionOutput.from_hex>['amount']>): Map<string, bigint> {
+  const all = new Map<string, bigint>();
+  const tokens = value.multiasset();
+  if (!tokens) return all;
+  const policies = tokens.keys();
+  for (let p = 0; p < policies.len(); p++) {
+    const assets = tokens.get(policies.get(p))!;
+    const names = assets.keys();
+    for (let n = 0; n < names.len(); n++) {
+      const quantity = BigInt(assets.get(names.get(n))!.to_str());
+      all.set(policies.get(p).to_hex() + toHex(names.get(n).name()), quantity);
+    }
+  }
+  return all;
+}
+
 const keyOf = (address: string): string | null => {
   const a = C.Address.from_bech32(address);
   const cred = (C.BaseAddress.from_address(a) ?? C.EnterpriseAddress.from_address(a))?.payment_cred();
@@ -124,6 +141,20 @@ function check(tx: Parsed, utxos: (ref: string) => Utxo | undefined, slot: numbe
   const spent = inputs.reduce((s, u) => s + u.lovelace, 0n);
   const paid = tx.outputs.reduce((s, u) => s + u.lovelace, 0n) + tx.fee;
   if (spent !== paid) throw refuse(`ValueNotConserved ${spent} ${paid}`);
+  // Every token that goes in comes out: nothing here mints or burns.
+  const tokens = (list: readonly Utxo[]) => {
+    const sum = new Map<string, bigint>();
+    for (const u of list) for (const [unit, q] of u.assets ?? []) sum.set(unit, (sum.get(unit) ?? 0n) + q);
+    return sum;
+  };
+  const [given, taken] = [tokens(inputs), tokens(tx.outputs)];
+  if (given.size !== taken.size || [...given].some(([unit, q]) => taken.get(unit) !== q)) {
+    throw refuse('ValueNotConserved (tokens)');
+  }
+  for (const o of tx.outputs) {
+    const size = txOutput({ address: o.address, lovelace: o.lovelace, ...(o.assets && { assets: o.assets }) }).amount();
+    if (size.to_bytes().length > p.maxValueSize) throw refuse('OutputTooBigUTxO');
+  }
   for (const h of tx.required) if (!tx.signers.has(h)) throw refuse(`MissingRequiredSigner ${h}`);
   for (const u of inputs) {
     const key = keyOf(u.address);
@@ -131,7 +162,12 @@ function check(tx: Parsed, utxos: (ref: string) => Utxo | undefined, slot: numbe
   }
   for (const o of tx.outputs) {
     const min = minAda(
-      { address: o.address, ...(o.datum && { datumHex: o.datum }), ...(o.refScript && { refScript: o.refScript }) },
+      {
+        address: o.address,
+        ...(o.assets && { assets: o.assets }),
+        ...(o.datum && { datumHex: o.datum }),
+        ...(o.refScript && { refScript: o.refScript }),
+      },
       p.coinsPerUtxoByte,
     );
     if (o.lovelace < min) throw refuse(`BabbageOutputTooSmall ${o.lovelace} < ${min}`);
@@ -158,20 +194,18 @@ function check(tx: Parsed, utxos: (ref: string) => Utxo | undefined, slot: numbe
     if (tx.fee > 0n && total * 100n < tx.fee * BigInt(p.collateralPercent)) throw refuse('InsufficientCollateral');
     if (!tx.collateral.length) throw refuse('NoCollateralInputs');
   }
-  if (p.minFeeA > 0) {
-    const refBytes = [...inputs, ...tx.references.map(resolve)].reduce((s, u) => s + (u.refScript?.length ?? 0) / 2, 0);
-    const refFee = refBytes
-      ? BigInt(
-          C.min_ref_script_fee(
-            refBytes,
-            C.UnitInterval.new(C.BigNum.from_str(String(p.refScriptFeePerByte)), C.BigNum.from_str('1')),
-          ).to_str(),
-        )
-      : 0n;
-    const units = [...tx.declared.values()].reduce((s, x) => s + x.mem * p.priceMem + x.steps * p.priceStep, 0);
-    const min = BigInt(p.minFeeA * tx.size + p.minFeeB + Math.ceil(units)) + refFee;
-    if (tx.fee < min) throw refuse(`FeeTooSmall ${tx.fee} < ${min}`);
-  }
+  const refBytes = [...inputs, ...tx.references.map(resolve)].reduce((s, u) => s + (u.refScript?.length ?? 0) / 2, 0);
+  const refFee = refBytes
+    ? BigInt(
+        C.min_ref_script_fee(
+          refBytes,
+          C.UnitInterval.new(C.BigNum.from_str(String(p.refScriptFeePerByte)), C.BigNum.from_str('1')),
+        ).to_str(),
+      )
+    : 0n;
+  const units = [...tx.declared.values()].reduce((s, x) => s + x.mem * p.priceMem + x.steps * p.priceStep, 0);
+  const min = BigInt(p.minFeeA * tx.size + p.minFeeB + Math.ceil(units)) + refFee;
+  if (tx.fee < min) throw refuse(`FeeTooSmall ${tx.fee} < ${min}`);
 }
 
 export class FakeChain implements ChainApi {
@@ -197,8 +231,15 @@ export class FakeChain implements ChainApi {
     this.ledger.set(refOf(u), { ...u, consumedBy: null });
   }
 
-  fund(address: string, lovelace: bigint): Utxo {
-    const u: Utxo = { txHash: txHash(), index: 0, address, lovelace, hasAssets: false };
+  fund(address: string, lovelace: bigint, assets?: Record<string, bigint>): Utxo {
+    const u: Utxo = {
+      txHash: txHash(),
+      index: 0,
+      address,
+      lovelace,
+      hasAssets: assets !== undefined,
+      ...(assets && { assets: new Map(Object.entries(assets)) }),
+    };
     this.#put(u);
     this.txs.set(u.txHash, { inputs: [], outputs: [refOf(u)], metadata: null });
     this.blocks.set(u.txHash, { height: this.height, time: this.now });
@@ -332,7 +373,8 @@ export class FakeChain implements ChainApi {
   }
 }
 
-const headParams: ProtocolParams = { ...preprod, minFeeA: 0, minFeeB: 0, priceMem: 0, priceStep: 0, refScriptFeePerByte: 0 };
+/** A head as it has to be: nothing costs a fee. */
+export const headParams: ProtocolParams = { ...preprod, minFeeA: 0, minFeeB: 0, priceMem: 0, priceStep: 0, refScriptFeePerByte: 0 };
 
 /** The node's Cardano key: its wallet pays increments and decrements. */
 export const nodeKey = signer('node');
@@ -345,6 +387,8 @@ export class FakeHead implements HeadApi {
   readonly snapshot = new Map<string, Utxo>();
   readonly pending = new Map<string, { commits: Commit[]; deadline: number; activated: boolean }>();
   decommitting: Utxo[] | null = null;
+  /** The node's ledger parameters; another set stands for a restart with them. */
+  ledger: ProtocolParams = headParams;
   readonly decommits: string[] = [];
   listener: (event: HeadEvent) => void = () => {};
   readonly chain: FakeChain;
@@ -437,7 +481,7 @@ export class FakeHead implements HeadApi {
     return [...this.snapshot.values(), ...unripe];
   }
   async params() {
-    return headParams;
+    return this.ledger;
   }
   async pendingDeposits() {
     return [...this.pending.keys()];
@@ -445,7 +489,7 @@ export class FakeHead implements HeadApi {
 
   #apply(cbor: string): Parsed {
     const tx = parse(cbor);
-    check(tx, (ref) => this.snapshot.get(ref), this.chain.slot, headParams);
+    check(tx, (ref) => this.snapshot.get(ref), this.chain.slot, this.ledger);
     return tx;
   }
 

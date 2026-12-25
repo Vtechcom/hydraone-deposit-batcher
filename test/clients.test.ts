@@ -40,6 +40,36 @@ describe('the chain API', () => {
     await expect(chain.submit('84a0')).rejects.toThrow(ChainUnavailable);
   });
 
+  it('reads every page of an address, with the assets of each UTxO, and counts none twice', async () => {
+    const entry = (n: number) => ({
+      tx_hash: n.toString(16).padStart(64, '0'),
+      output_index: 0,
+      address: 'addr_test1x',
+      amount: [
+        { unit: 'lovelace', quantity: '1200000' },
+        { unit: `${'ab'.repeat(28)}74`, quantity: '18446744073709551615' },
+      ],
+    });
+    const asked: string[] = [];
+    const chain = createBlockfrost({
+      url: 'https://provider.example/api/v0',
+      key: 'k',
+      requestsPerSecond: 1000,
+      sleep: async () => {},
+      fetch: (async (url: string) => {
+        asked.push(url.replace(/^.*\?/, ''));
+        // The list moved between the two pages: the last of the first comes again.
+        const from = url.endsWith('page=1') ? 0 : 99;
+        const length = url.endsWith('page=1') ? 100 : 51;
+        return new Response(JSON.stringify(Array.from({ length }, (_, i) => entry(from + i))));
+      }) as typeof fetch,
+    });
+    const utxos = await chain.utxos('addr_test1x');
+    expect(asked).toEqual(['count=100&page=1', 'count=100&page=2']);
+    expect(utxos).toHaveLength(150);
+    expect([...utxos[149]!.assets!]).toEqual([[`${'ab'.repeat(28)}74`, 2n ** 64n - 1n]]);
+  });
+
   it('tells a refusal from no answer, naming neither the address nor the key', async () => {
     await expect(answers([400], 'BadInputs').chain.submit('84a0')).rejects.toThrow(SubmitRejected);
     const failed = await answers([500, 500, 500]).chain.tip().catch((e: unknown) => e as Error);

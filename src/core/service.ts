@@ -3,10 +3,12 @@
 import type { PublicKey, Vkeywitness } from '@emurgo/cardano-serialization-lib-nodejs';
 import { randomUUID } from 'node:crypto';
 
+import type { BatchRow, OpenOrder } from '../console/contract.ts';
 import {
   BatcherError,
-  type BatcherCore,
   type BatcherInfo,
+  type ConsoleCore,
+  type CoreSnapshot,
   type BuiltDeposit,
   type BuiltTransaction,
   type DepositRequest,
@@ -28,9 +30,23 @@ import { msUntil } from './engine/budget.ts';
 import { headBusy, MAX_STALLED, stalledBatches } from './engine/deposits.ts';
 import { refundAddress } from './engine/players.ts';
 import { tick, type Seen } from './engine/tick.ts';
+import type { History } from './history.ts';
+import { Trace } from './record.ts';
 import { HeadUnavailable, type HeadApi, type HeadEvent } from './head/api.ts';
+import { feeless, headCharges } from './head/fees.ts';
 import type { Signer } from './keys.ts';
-import { C, isSpendableFunds, minAda, msToSlot, parseRef, refOf, slotToMs, txIdOf, type Utxo } from './ledger.ts';
+import {
+  C,
+  isDepositFunds,
+  isSpendableFunds,
+  minAda,
+  msToSlot,
+  parseRef,
+  refOf,
+  slotToMs,
+  txIdOf,
+  type Utxo,
+} from './ledger.ts';
 import { BATCH_SIZE, MIN_DEPOSIT, MIN_WITHDRAWAL, REFUND_AFTER_MS, WINDOW_MS } from './select.ts';
 import { publicTransfer, type Store, type TransferRow } from './store.ts';
 import { NotEnoughFunds, TxTooLarge } from './tx/build.ts';
@@ -48,6 +64,8 @@ export interface ServiceDeps {
   batcher: Signer;
   settings: ServiceSettings;
   gate: GameGate;
+  /** Where the cycles are recorded; without it they are not. */
+  history?: History;
   now?: () => number;
   log?: Log;
   /** How long the loop rests while something is under way, and while nothing is. */
@@ -68,6 +86,9 @@ const WITHDRAWAL_BEHIND_DEPOSIT_SECONDS = 150;
 
 const ada = (lovelace: bigint) => `${Number(lovelace) / 1e6} ADA`;
 const unavailable = (what: string) => new BatcherError('UNAVAILABLE', what);
+/** For a player, against a head that charges: nothing is built for them to sign. */
+const onHold = () =>
+  unavailable('This is on hold while the head is set up to charge fees. Your money stays where it is; try again later.');
 
 /**
  * The least that can be withdrawn: 1.6 ADA, or more if the ledger asks more for the order
@@ -84,8 +105,13 @@ export function smallestWithdrawal(coinsPerUtxoByte: number): bigint {
   return least > MIN_WITHDRAWAL ? least : MIN_WITHDRAWAL;
 }
 
-export class Service implements BatcherCore {
+export class Service implements ConsoleCore {
   readonly engine: Engine;
+  readonly #history: History | null;
+  #takeover: (() => boolean) | null = null;
+  #held = false;
+  /** When the next cycle is due while the loop rests; null while one runs. */
+  #nextCycleAt: number | null = null;
   readonly #gate: GameGate;
   readonly #settings: ServiceSettings;
   readonly #interval: number;
@@ -103,15 +129,19 @@ export class Service implements BatcherCore {
     this.#settings = deps.settings;
     this.#interval = deps.intervalMs ?? 10_000;
     this.#idleInterval = deps.idleIntervalMs ?? 30_000;
+    this.#history = deps.history ?? null;
+    const now = deps.now ?? Date.now;
+    const log: Log = deps.log ?? (() => {});
     this.engine = {
       chain: deps.chain,
-      head: deps.head,
+      head: feeless(deps.head),
       store: deps.store,
       script: deps.script,
       batcher: deps.batcher,
       settings: deps.settings,
-      now: deps.now ?? Date.now,
-      log: deps.log ?? (() => {}),
+      now,
+      log,
+      trace: new Trace(this.#history, now, (reason) => log('warn', 'record-failed', { reason })),
       holder: randomUUID(),
       events: {
         finalized: new Set(),
@@ -160,6 +190,122 @@ export class Service implements BatcherCore {
     return this.#active;
   }
 
+  // ---- what the console asks -------------------------------------------------------------
+
+  get history(): History {
+    if (!this.#history) throw new Error('This service keeps no history.');
+    return this.#history;
+  }
+
+  betweenCycles<T>(work: () => T): Promise<T> {
+    // The chain of the passes is the lock of the cycle.
+    const done = this.#pass.then(work);
+    this.#pass = done.then(
+      () => this.#wakeUp(),
+      () => {},
+    );
+    return done;
+  }
+
+  blockingHeadChange(): { batches: BatchRow[]; orders: OpenOrder[] } {
+    const { store, settings, now } = this.engine;
+    const dayAgo = now() - WINDOW_MS;
+    const batches = store
+      .openJobs('deposit', 'withdraw-head', 'withdraw-l1')
+      // One whose payout was not found never closes by itself: after a day it no longer holds.
+      .filter((job) => !(job.data.unproven && (job.sentAt ?? job.createdAt) < dayAgo))
+      .flatMap((job) => {
+        const batch = this.history.batchByTx(job.txId);
+        if (!batch) return [];
+        const { events: _, transfers: __, ...row } = batch;
+        return [row];
+      });
+    const fee = settings.depositFee;
+    const orders = store
+      .transfersByStatus('submitted', 'waiting')
+      // Built here, seen in the head, or one a batch would take. Anybody can write an order by
+      // hand that no batch takes, and such a one holds nothing.
+      .filter((t) => t.unsignedCbor !== null || (t.kind === 'withdrawal' ? t.headSeen : t.fee >= fee && t.fee <= 2n * fee))
+      .map(({ txId, kind, status, amount, address, createdAt }) => ({
+        txId,
+        kind,
+        status,
+        amount: String(amount),
+        address,
+        createdAt,
+      }));
+    return { batches, orders };
+  }
+
+  holdDeposits(held: boolean): void {
+    this.#held = held;
+  }
+
+  onTakeover(rebuild: () => boolean): void {
+    this.#takeover = rebuild;
+  }
+
+  /**
+   * For a process that was standing by: takes the lease before anything is done with it, since
+   * what the holder before it stored comes first. False while there is no cycle to run.
+   */
+  #takeOver(): boolean {
+    if (!this.engine.store.lease(this.engine.holder, LEASE_MS)) return false;
+    this.#history?.reload();
+    if (this.#takeover?.()) {
+      this.halt();
+      return false;
+    }
+    this.#active = true;
+    return true;
+  }
+
+  halt(): void {
+    this.#running = false;
+    this.engine.stopping = true;
+    this.#wake?.();
+  }
+
+  close(): void {
+    void Promise.allSettled([this.#loop, this.#pass]).then(() => this.engine.store.close());
+  }
+
+  snapshot(): CoreSnapshot {
+    const { store, head, batcher, settings, read, warnings } = this.engine;
+    const state = head.state();
+    const seen = this.#seen;
+    const nodeKeyHash = state.nodeKeyHash ?? read.nodeWallet?.keyHash ?? null;
+    const transfers = store.transfersByStatus('submitted', 'waiting');
+    const standby = this.#active ? [] : [{ code: 'standby', message: 'another process holds the lease' }];
+    return {
+      head: { status: state.status, id: state.headId, synced: state.synced },
+      lastHeadId: store.meta('head_id'),
+      depositsPaused: this.#paused(),
+      wallets: {
+        fee: {
+          address: batcher.address,
+          free: seen ? seen.spendable - seen.reserved : null,
+          warnBelow: settings.warnBelow,
+          pauseBelow: settings.pauseBelow,
+        },
+        node: {
+          address: nodeKeyHash ? enterpriseAddress(nodeKeyHash) : null,
+          free: read.nodeWallet?.lovelace ?? null,
+          warnBelow: settings.nodeWalletWarnBelow,
+          pauseBelow: settings.nodeWalletPauseBelow,
+        },
+        feePot: seen?.feeFund ?? null,
+      },
+      warnings: [...warnings.values(), ...standby],
+      queue: {
+        deposits: transfers.filter((t) => t.kind === 'deposit').length,
+        withdrawals: transfers.filter((t) => t.kind === 'withdrawal').length,
+        refunds: store.debts().length,
+      },
+      nextCycleAt: this.#nextCycleAt,
+    };
+  }
+
   async #run(): Promise<void> {
     // The lease is renewed also while a long pass waits for the provider.
     const renew = setInterval(() => {
@@ -170,7 +316,9 @@ export class Service implements BatcherCore {
       if (!this.#running) break;
       await new Promise<void>((resolve) => {
         if (this.#woken) return resolve();
-        const timer = setTimeout(resolve, this.restMs());
+        const rest = this.restMs();
+        this.#nextCycleAt = this.engine.now() + rest;
+        const timer = setTimeout(resolve, rest);
         this.#wake = () => {
           clearTimeout(timer);
           resolve();
@@ -178,6 +326,7 @@ export class Service implements BatcherCore {
       });
       this.#wake = null;
       this.#woken = false;
+      this.#nextCycleAt = null;
     }
     clearInterval(renew);
   }
@@ -197,13 +346,15 @@ export class Service implements BatcherCore {
   pass(): Promise<void> {
     this.#pass = this.#pass.then(async () => {
       try {
+        if (!this.#active && !this.engine.stopping && !this.#takeOver()) return;
         const seen = await tick(this.engine);
         if (seen) this.#seen = seen;
         // Not after `stop` released the lease.
         if (!this.engine.stopping) this.#active = this.engine.store.lease(this.engine.holder, LEASE_MS);
       } catch (error) {
         this.engine.log('error', 'pass-failed', { reason: (error as Error).message.slice(0, 500) });
-        this.engine.warnings.set('loop', { code: 'loop', message: (error as Error).message.slice(0, 300) });
+        const reason = (error as Error).message.slice(0, 300);
+        this.engine.warnings.set('loop', { code: 'loop', message: reason, params: { reason } });
         return;
       }
       this.engine.warnings.delete('loop');
@@ -223,13 +374,16 @@ export class Service implements BatcherCore {
       events.decommitted = [...events.decommitted.slice(-20), { at: this.engine.now(), outputs: event.outputs }];
     }
     else if (event.tag === 'DecommitInvalid') events.refused.set(event.txId, event.reason);
+    // The node may have been restarted with other parameters.
+    else this.engine.headParams = null;
     this.#wakeUp();
   }
 
   // ---- what the API asks -----------------------------------------------------------------
 
   #requireActive(): void {
-    if (!this.#active) throw unavailable('This batcher is standing by. Try again shortly.');
+    // Also while a restart is on its way: what is built or sent now may be for the settings before.
+    if (!this.#active || this.engine.stopping) throw unavailable('This batcher is standing by. Try again shortly.');
   }
 
   /** Turns a provider or node that does not answer into an answer for the player. */
@@ -248,10 +402,12 @@ export class Service implements BatcherCore {
     const seen = this.#seen;
     return (
       !this.#active ||
+      this.#held ||
       head.status !== 'Open' ||
       !head.synced ||
       depositTiming(this.engine.script, head, this.#settings.depositWindowMs) !== null ||
       this.engine.warnings.has('head-min-ada') ||
+      this.engine.warnings.has('head-fees') ||
       nodeWalletLow(this.engine) ||
       stalledBatches(this.engine).length >= MAX_STALLED ||
       this.engine.warnings.has('chain') ||
@@ -319,7 +475,8 @@ export class Service implements BatcherCore {
     return this.#reach(async () => {
       const fee = this.#settings.depositFee;
       const total = amount + fee;
-      const funds = (await this.engine.chain.utxos(request.address)).filter(isSpendableFunds);
+      const held = await this.engine.chain.utxos(request.address);
+      const funds = held.filter(isDepositFunds);
       const params = await this.engine.chain.params();
       const tip = await this.engine.chain.tip();
       const validTo = Math.max(tip.slot, msToSlot(this.#now())) + DEPOSIT_SIGN_SLOTS;
@@ -342,7 +499,10 @@ export class Service implements BatcherCore {
             funds,
             validTo,
           }),
-        `Your wallet needs ${ada(total)}, the network fee, and 2 ADA more that stay with you.`,
+        (error) => {
+          const aside = held.filter((u) => !isDepositFunds(u)).reduce((s, u) => s + u.lovelace, 0n);
+          return aside ? `${error.message} Another ${ada(aside)} sits with a datum or a script and is not used.` : error.message;
+        },
       );
       this.#remember(tx, 'deposit', amount, fee, request.address, wallet.paymentKeyHash, game, validTo);
       return { txCbor: tx.cbor, txId: tx.txId, amount, fee, total, expiresAt: slotToMs(validTo) };
@@ -356,6 +516,8 @@ export class Service implements BatcherCore {
     const wallet = parseWalletAddress(request.address);
     this.#limit(wallet.paymentKeyHash);
     return this.#reach(async () => {
+      const params = await this.engine.head.params();
+      if (headCharges(params).length) throw onHold();
       const unripe = new Set(
         this.engine.store.openJobs('deposit').flatMap((j) => (j.data.orders ?? []).map((o) => o.head)),
       );
@@ -364,7 +526,6 @@ export class Service implements BatcherCore {
       );
       const balance = coins.reduce((s, u) => s + u.lovelace, 0n);
       const asked = request.amount === 'all' ? balance : request.amount;
-      const params = await this.engine.head.params();
       const smallest = smallestWithdrawal(params.coinsPerUtxoByte);
       if (asked < smallest) throw new BatcherError('AMOUNT_TOO_SMALL', `Withdraw at least ${ada(smallest)}.`);
       const validTo = msToSlot(this.#now()) + SIGN_SLOTS;
@@ -431,6 +592,7 @@ export class Service implements BatcherCore {
       );
       const validTo = tip.slot + SIGN_SLOTS;
       const params = inHead ? await this.engine.head.params() : await chain.params();
+      if (inHead && headCharges(params).length) throw onHold();
       const reference = inHead ? undefined : (this.#seen?.referenceScript ?? undefined);
       const tx = this.#funded(
         () =>
@@ -462,11 +624,13 @@ export class Service implements BatcherCore {
     });
   }
 
-  #funded<T>(build: () => T, message: string): T {
+  #funded<T>(build: () => T, message: string | ((error: NotEnoughFunds) => string)): T {
     try {
       return build();
     } catch (error) {
-      if (error instanceof NotEnoughFunds) throw new BatcherError('INSUFFICIENT_FUNDS', message);
+      if (error instanceof NotEnoughFunds) {
+        throw new BatcherError('INSUFFICIENT_FUNDS', typeof message === 'string' ? message : message(error));
+      }
       if (error instanceof TxTooLarge) {
         throw new BatcherError('INSUFFICIENT_FUNDS', 'Your balance is split in too many parts. Withdraw a smaller amount first.');
       }
@@ -534,6 +698,10 @@ export class Service implements BatcherCore {
       if (transfer.status === 'expired') throw new BatcherError('TX_REJECTED', 'This transaction expired. Start again.');
       // Sent before: the same answer again.
       if (transfer.status !== 'created') return result;
+      // An order for a head that is no longer this one would be money no batch takes.
+      if (transfer.kind === 'deposit' && headOfOrder(transfer.unsignedCbor) !== this.#headId()) {
+        throw new BatcherError('TX_REJECTED', 'The head has changed since this transaction was built. Start again.');
+      }
       const signed = witnessed(transfer.unsignedCbor, request, transfer.owner);
       store.setStatus(transfer.ref, 'submitted', { signedCbor: signed });
       await this.#deliver(signed, transfer.kind === 'withdrawal', () =>
@@ -641,6 +809,12 @@ export class Service implements BatcherCore {
   async markEventFailed(id: number, retryAt: number | null): Promise<void> {
     this.engine.store.eventFailed(id, retryAt);
   }
+}
+
+/** The head the deposit order of a transaction built here names. */
+function headOfOrder(cbor: string): string | null {
+  const order = readOrder(C.Transaction.from_hex(cbor).body().outputs().get(0).plutus_data()?.to_hex());
+  return order?.kind === 'deposit' ? order.headId : null;
 }
 
 /**

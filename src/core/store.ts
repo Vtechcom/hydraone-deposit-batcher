@@ -61,6 +61,8 @@ export interface JobData {
   overdue?: boolean;
   /** Deposit: the head has not taken it in time. It is followed on; the next one runs. */
   stalled?: boolean;
+  /** Collateral: the fee its order was placed with. */
+  fee?: string;
   /** Recovery and fee refund: the deposit they are about, and the orders they give the fee back for. */
   depositTxId?: string;
   refunded?: string[];
@@ -166,6 +168,19 @@ const jobRow = (r: Row): Job => ({
   data: JSON.parse(r['data'] as string) as JobData,
 });
 
+export interface ListedJob {
+  id: number;
+  job: Job;
+  /** Null while open, and for jobs closed before this was kept. */
+  closedAt: number | null;
+}
+
+const listedJob = (r: Row): ListedJob => ({
+  id: Number(r['id']),
+  job: jobRow(r),
+  closedAt: r['closed_at'] === null ? null : Number(r['closed_at']),
+});
+
 export const publicTransfer = (t: TransferRow): Transfer =>
   ({
     txId: t.txId,
@@ -185,13 +200,29 @@ export class Store {
   readonly #now: () => number;
   /** True when the database did not exist before: history has to be read from the chain. */
   readonly fresh: boolean;
+  /** How often a transfer was added or changed: what a step that reads orders did. */
+  changes = 0;
 
   constructor(path: string, now: () => number = Date.now) {
     this.#now = now;
     this.#db = new DatabaseSync(path);
     this.#db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
     this.#db.exec(SCHEMA);
+    this.#upgrade();
     this.fresh = this.meta('rebuilt_at') === null;
+  }
+
+  /** Columns added after the first release, for a database made before them. */
+  #upgrade(): void {
+    const jobs = this.#db.prepare('PRAGMA table_info(jobs)').all() as Row[];
+    if (!jobs.some((column) => column['name'] === 'closed_at')) {
+      this.#db.exec('ALTER TABLE jobs ADD COLUMN closed_at INTEGER');
+    }
+  }
+
+  /** For what else is kept in this file: one connection, so that its writes join `atomic`. */
+  get database(): DatabaseSync {
+    return this.#db;
   }
 
   close(): void {
@@ -247,7 +278,7 @@ export class Store {
 
   insertTransfer(t: Omit<TransferRow, 'createdAt' | 'updatedAt' | 'headSeen'> & { headSeen?: boolean }): void {
     const now = this.#now();
-    this.#db
+    const added = this.#db
       .prepare(
         `INSERT OR IGNORE INTO transfers (ref, tx_id, kind, status, amount, fee, address, owner, game, seen,
            created_at, updated_at, unsigned_cbor, signed_cbor, valid_to, head_seen)
@@ -271,6 +302,7 @@ export class Store {
         t.validTo,
         t.headSeen ? 1 : 0,
       );
+    this.changes += Number(added.changes);
   }
 
   seenInHead(ref: string): void {
@@ -288,6 +320,7 @@ export class Store {
     this.#db
       .prepare('UPDATE transfers SET status = ?, seen = ?, signed_cbor = ?, updated_at = ? WHERE ref = ?')
       .run(status, seen ? 1 : 0, signed, now, ref);
+    this.changes++;
     // A withdrawal is rewarded only if its money was in the head: an order written
     // straight to L1 is paid back and reported to nobody.
     if (status === 'done' && (t.kind === 'deposit' || t.headSeen)) {
@@ -309,6 +342,7 @@ export class Store {
   /** The order got a new reference: the head closed and fanned it out to L1. */
   moveTransfer(from: string, to: string): void {
     this.#db.prepare('UPDATE OR IGNORE transfers SET ref = ?, updated_at = ? WHERE ref = ?').run(to, this.#now(), from);
+    this.changes++;
   }
 
   transferByRef(ref: string): TransferRow | null {
@@ -377,9 +411,36 @@ export class Store {
   }
 
   saveJob(job: Job): void {
+    const closedAt = job.status === 'open' ? null : this.#now();
     this.#db
-      .prepare('UPDATE jobs SET status = ?, on_chain = ?, sent_at = ?, data = ? WHERE tx_id = ?')
-      .run(job.status, job.onChain ? 1 : 0, job.sentAt, JSON.stringify(job.data), job.txId);
+      .prepare(
+        `UPDATE jobs SET status = ?1, on_chain = ?2, sent_at = ?3, data = ?4,
+           closed_at = CASE WHEN ?1 = 'open' THEN NULL ELSE COALESCE(closed_at, ?5) END WHERE tx_id = ?6`,
+      )
+      .run(job.status, job.onChain ? 1 : 0, job.sentAt, JSON.stringify(job.data), closedAt, job.txId);
+  }
+
+  /** Jobs with the newest first; `id` grows with every job added, `before` pages back. */
+  listJobs(query: { kind?: JobKind; open?: boolean; before?: number; limit: number }): ListedJob[] {
+    const where: string[] = [];
+    const values: (string | number)[] = [];
+    if (query.kind !== undefined) {
+      where.push('kind = ?');
+      values.push(query.kind);
+    }
+    if (query.open !== undefined) where.push(query.open ? "status = 'open'" : "status <> 'open'");
+    if (query.before !== undefined) {
+      where.push('rowid < ?');
+      values.push(query.before);
+    }
+    const sql = `SELECT rowid AS id, * FROM jobs ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY rowid DESC LIMIT ?`;
+    return (this.#db.prepare(sql).all(...values, query.limit) as Row[]).map(listedJob);
+  }
+
+  listedJob(txId: string): ListedJob | null {
+    const row = this.#db.prepare('SELECT rowid AS id, * FROM jobs WHERE tx_id = ?').get(txId) as Row | undefined;
+    return row ? listedJob(row) : null;
   }
 
   job(txId: string): Job | null {

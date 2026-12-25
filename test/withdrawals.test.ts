@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { available } from '../src/core/engine/budget.ts';
 import { withdrawDatum } from '../src/core/contract.ts';
 import { txIdOf } from '../src/core/ledger.ts';
 import { encodeDataHex } from '../src/core/plutus.ts';
-import { ada, batcher, script, signer, withdrawOrder, type Player } from './support.ts';
+import { headParams } from './fake.ts';
+import { ada, batcher, params as preprod, script, signer, withdrawOrder, type Player } from './support.ts';
 import { World } from './world.ts';
 
 let world: World;
@@ -321,6 +323,57 @@ describe('a head whose ledger allows smaller outputs than L1', () => {
     expect((await world.service.info()).paused).toBe(true);
     await expect(world.deposit(world.join(1))).rejects.toMatchObject({ code: 'PAUSED' });
     expect((await world.service.operatorStatus()).warnings.map((w) => w.code)).toContain('head-min-ada');
+  });
+});
+
+describe('a head that charges for execution', () => {
+  const priced = { ...headParams, priceMem: preprod.priceMem, priceStep: preprod.priceStep };
+
+  it('holds everything that would pay in it, and pays the order that waited once the prices are 0', async () => {
+    world = new World();
+    await world.ready();
+    const who = inHead(1);
+    world.head.give(who.wallet, ada(3));
+    // As the release before this one did: it built without a fee whatever the head asked, and was refused.
+    world.head.ledger = priced;
+    const read = world.head.params.bind(world.head);
+    world.head.params = async () => headParams;
+    const id = await world.withdraw(who, ada(4));
+    await world.run(1, 10);
+    expect(world.head.decommits).toHaveLength(0);
+    expect(world.jobs('withdraw-head')).toHaveLength(1);
+
+    world.head.params = read;
+    world.restart();
+    await world.run(1, 200);
+    await world.run(3);
+    expect(world.jobs('withdraw-head')).toHaveLength(0);
+    expect(await world.status(id)).toBe('waiting');
+    expect(available(world.service.engine, 'decommit')).toBe(world.settings.withdrawalBurst);
+    expect((await world.service.operatorStatus()).warnings.map((w) => w.code)).toEqual(['head-fees']);
+    expect((await world.service.info()).paused).toBe(true);
+    await expect(world.deposit(world.join(2))).rejects.toMatchObject({ code: 'PAUSED' });
+    await expect(world.withdraw(who, ada(2))).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    const { ref } = (await world.service.transfer(id))!;
+    await expect(world.service.buildRefund({ ref: ref! })).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+
+    // The node is restarted with the new parameters; no word from it is needed.
+    world.head.ledger = headParams;
+    await world.run(1);
+    world.head.finalizeDecommit();
+    await world.run(1);
+    expect(await world.status(id)).toBe('done');
+    expect((await world.service.operatorStatus()).warnings).toEqual([]);
+  });
+
+  it('is noticed when the node comes back, without waiting for the parameters to be read again', async () => {
+    world = new World();
+    await world.ready();
+    expect((await world.service.info()).paused).toBe(false);
+    world.head.ledger = priced;
+    world.service.onHeadEvent({ tag: 'Changed' });
+    await world.run(1);
+    expect((await world.service.info()).paused).toBe(true);
   });
 });
 

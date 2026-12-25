@@ -18,6 +18,8 @@ export function edge(log: (error: unknown) => void) {
     request.url = literal + (at < 0 ? '' : request.url.slice(at));
 
     if (path === '/healthz' || path === '/v1/admin' || path.startsWith('/v1/admin/')) return next();
+    // The console is for its own page: no other origin may read an answer of it.
+    if (path === '/admin' || path.startsWith('/admin/')) return next();
 
     // Every origin, and before anything can fail, so that a page can read why it was refused.
     // Which game may deposit is `GameGate`'s to say; CORS would only hide its answer.

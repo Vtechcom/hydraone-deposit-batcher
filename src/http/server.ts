@@ -10,8 +10,9 @@ import express from 'express';
 import type { Config } from '../config.ts';
 import type { GameRegistry } from '../games/registry.ts';
 import type { BatcherCore, OperatorWarning } from '../ports.ts';
-import { BATCHER_CORE, CLOCK, CONFIG, GAME_REGISTRY, LOG_ERROR, OPERATOR_WARNINGS } from '../tokens.ts';
+import { BATCHER_CORE, CLOCK, CONFIG, CONSOLE, GAME_REGISTRY, LOG_ERROR, OPERATOR_WARNINGS } from '../tokens.ts';
 import { ApiModule } from './api.module.ts';
+import { consoleEdge, type ConsoleBackend } from './console-api.ts';
 import { setupDocs } from './docs.ts';
 import { edge } from './edge.ts';
 
@@ -40,6 +41,8 @@ export async function createApp(
     { bodyParser: false, logger, abortOnError: false },
   );
   app.use(edge(app.get<(error: unknown) => void>(LOG_ERROR, { strict: false })));
+  const backend = app.get<ConsoleBackend | null>(CONSOLE, { strict: false });
+  if (backend) app.use(consoleEdge(backend));
   if (app.get<HttpConfig>(CONFIG, { strict: false }).docs) setupDocs(app);
 
   const server = app.getHttpServer();
@@ -57,6 +60,7 @@ export interface ServerOptions {
   /** Added to the warnings of the operator status. */
   warnings?: () => OperatorWarning[];
   now?: () => number;
+  console?: ConsoleBackend;
 }
 
 @Module({})
@@ -64,7 +68,7 @@ class GivenPartsModule {}
 
 /** The API over parts that are already made, not yet listening: what the tests start. */
 export async function createApiServer(options: ServerOptions): Promise<Server> {
-  const { core, config, registry, logError, warnings = () => [], now = Date.now } = options;
+  const { core, config, registry, logError, warnings = () => [], now = Date.now, console: backend = null } = options;
   const parts = [
     { provide: BATCHER_CORE, useValue: core },
     { provide: CONFIG, useValue: config },
@@ -72,6 +76,7 @@ export async function createApiServer(options: ServerOptions): Promise<Server> {
     { provide: LOG_ERROR, useValue: logError },
     { provide: OPERATOR_WARNINGS, useValue: warnings },
     { provide: CLOCK, useValue: now },
+    { provide: CONSOLE, useValue: backend },
   ];
   const app = await createApp({ module: GivenPartsModule, global: true, providers: parts, exports: parts });
   await app.init();

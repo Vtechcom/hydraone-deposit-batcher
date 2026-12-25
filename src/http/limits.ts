@@ -12,7 +12,9 @@ export interface RateLimiter {
   take(key: string): void;
 }
 
-export function createRateLimiter(perMinute: number, now: () => number): RateLimiter {
+/** `perMinute` as a function when it may change while the limiter is in use. */
+export function createRateLimiter(perMinute: number | (() => number), now: () => number): RateLimiter {
+  const allowed = typeof perMinute === 'function' ? perMinute : () => perMinute;
   let window = 0;
   const counts = new Map<string, number>();
   return {
@@ -25,7 +27,7 @@ export function createRateLimiter(perMinute: number, now: () => number): RateLim
       }
       const count = (counts.get(key) ?? 0) + 1;
       counts.set(key, count);
-      if (count > perMinute) {
+      if (count > allowed()) {
         const retryAfter = Math.ceil(((current + 1) * WINDOW_MS - time) / 1000);
         throw new HttpError(429, 'RATE_LIMITED', 'Too many requests. Wait a minute and try again.', {
           'retry-after': String(retryAfter),

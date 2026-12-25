@@ -15,5 +15,13 @@ export const DELIVERY_FAILURES = Symbol('DeliveryFailures');
 export const OPERATOR_WARNINGS = Symbol('OperatorWarnings');
 /** `() => number`, milliseconds. */
 export const CLOCK = Symbol('Clock');
+/** `ConsoleBackend` of http/console-api.ts, or null without `ADMIN_PASSWORD`. */
+export const CONSOLE = Symbol('Console');
+/** `(text) => string` that takes the secrets out. */
+export const REDACT = Symbol('Redact');
+/** `HostParts` of console.module.ts. */
+export const HOST = Symbol('Host');
+/** `() => Text[]`: what the start left out of the stored settings. */
+export const SETTING_WARNINGS = Symbol('SettingWarnings');
 /** Where an error nobody planned for goes. */
 export const LOG_ERROR = Symbol('LogError');

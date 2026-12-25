@@ -5,7 +5,9 @@ import type { OperatorWarning } from '../../ports.ts';
 import { ChainUnavailable, SubmitRejected, type ChainApi, type TxOnChain } from '../chain/api.ts';
 import type { BatcherScript } from '../contract.ts';
 import type { HeadApi, HeadState, PaidOutput } from '../head/api.ts';
+import { headCharges } from '../head/fees.ts';
 import type { Signer } from '../keys.ts';
+import type { Params, Trace } from '../record.ts';
 import { ScriptFailed } from '../evaluate.ts';
 import { C, isSpendableFunds, msToSlot, refOf, type ProtocolParams, type Utxo } from '../ledger.ts';
 import type { Job, Store } from '../store.ts';
@@ -60,6 +62,8 @@ export interface Engine {
   settings: EngineSettings;
   now: () => number;
   log: Log;
+  /** What the cycles say of themselves. */
+  trace: Trace;
   holder: string;
   events: HeadEvents;
   /** Orders that made a batch fail, and until when they are left out. */
@@ -128,6 +132,13 @@ export function depositTiming(script: BatcherScript, head: HeadState, windowMs: 
 export const headMinAdaTooLow = (world: { params: ProtocolParams; headParams: ProtocolParams | null }): boolean =>
   world.headParams !== null && world.headParams.coinsPerUtxoByte < world.params.coinsPerUtxoByte;
 
+/**
+ * The head's parameters are known and ask for no fee. Only then is a transaction made in the
+ * head: the node would refuse one without the fee, and none is ever paid (head/fees.ts).
+ */
+export const headIsFree = (world: { headParams: ProtocolParams | null }): boolean =>
+  world.headParams !== null && headCharges(world.headParams).length === 0;
+
 /** True when the node's wallet is known to be too low to take another deposit. */
 export const nodeWalletLow = (engine: Engine): boolean =>
   engine.read.nodeWallet !== null && engine.read.nodeWallet.lovelace < engine.settings.nodeWalletPauseBelow;
@@ -149,7 +160,11 @@ export function busyOnL1(engine: Engine, script: readonly Utxo[]): boolean {
 /** Deep enough that a rollback is not expected to undo it. */
 export async function confirmed(engine: Engine, txId: string): Promise<boolean> {
   const inclusion = await engine.chain.inclusion(txId);
-  return inclusion !== null && inclusion.depth >= engine.settings.confirmationBlocks;
+  if (inclusion === null) return false;
+  engine.trace.batch(txId, 'batch-in-block', 'In a block');
+  if (inclusion.depth < engine.settings.confirmationBlocks) return false;
+  engine.trace.batch(txId, 'batch-confirmed', 'Deep enough to be settled');
+  return true;
 }
 
 /** How far the clock may run ahead of the latest block and still set a validity bound. */
@@ -164,13 +179,20 @@ export const RESEND_MS = 30_000;
 export const EXPIRY_MARGIN_SLOTS = 60;
 export const LEASE_MS = 30_000;
 
-export function warn(engine: Engine, code: string, message: string | null): void {
+/** `textCode` for the console, where one code stands for more than one sentence. */
+export function warn(
+  engine: Engine,
+  code: string,
+  message: string | null,
+  params: Params = {},
+  textCode?: string,
+): void {
   if (message === null) {
     engine.warnings.delete(code);
     return;
   }
   if (engine.warnings.get(code)?.message !== message) engine.log('warn', code, { message });
-  engine.warnings.set(code, { code, message });
+  engine.warnings.set(code, { code, message, params, ...(textCode !== undefined && { textCode }) });
 }
 
 export const inputsOf = (cbor: string): string[] => {
@@ -271,16 +293,25 @@ export function buildWhatFits<O extends { utxo: Utxo }, T>(
 /** Sends a stored batch transaction again or for the first time. Never anything else. */
 export async function send(engine: Engine, job: Job): Promise<void> {
   if (!job.cbor || !holdsLease(engine)) return;
+  const first = job.sentAt === null;
   job.sentAt = engine.now();
   engine.store.saveJob(job);
   try {
     await engine.chain.submit(job.cbor);
     engine.log('info', 'sent', { kind: job.kind, txId: job.txId });
+    const params = { kind: job.kind, txId: job.txId };
+    if (first) engine.trace.did('batch-sent', `sent the ${job.kind} transaction`, params, job.txId);
+    else engine.trace.did('batch-resent', `sent the ${job.kind} transaction again`, params, job.txId);
+    engine.trace.batch(job.txId, 'batch-sent', 'Sent to the chain');
   } catch (error) {
     // Refused may mean it is already in; unreachable says nothing. Both are settled by
     // looking at the chain, and by sending the same bytes again until it expires.
     if (!(error instanceof SubmitRejected) && !(error instanceof ChainUnavailable)) throw error;
     engine.log('warn', 'send-failed', { kind: job.kind, txId: job.txId, reason: error.message.slice(0, 300) });
+    const params = { kind: job.kind, txId: job.txId, reason: error.message.slice(0, 300) };
+    const message = `the ${job.kind} transaction was not taken; it is sent again: ${params.reason}`;
+    if (first) engine.trace.fail('send-failed', message, params);
+    else engine.trace.why('send-failed', message, params);
   }
 }
 
@@ -291,14 +322,30 @@ export async function settle(
   job: Job,
 ): Promise<{ state: 'onchain'; tx: TxOnChain } | { state: 'pending' | 'expired' }> {
   const tx = await engine.chain.transaction(job.txId);
-  if (tx) return { state: 'onchain', tx };
+  if (tx) {
+    engine.trace.batch(job.txId, 'batch-in-block', 'In a block');
+    return { state: 'onchain', tx };
+  }
   if (job.validTo !== null && world.tipSlot > job.validTo + EXPIRY_MARGIN_SLOTS) return { state: 'expired' };
   if (job.sentAt === null || engine.now() - job.sentAt >= RESEND_MS) await send(engine, job);
   return { state: 'pending' };
 }
 
-export function close(engine: Engine, job: Job, status: 'done' | 'failed'): void {
+export interface Ending {
+  code: string;
+  message: string;
+}
+
+const ENDINGS: Record<'done' | 'failed', Ending> = {
+  done: { code: 'batch-done', message: 'Done' },
+  failed: { code: 'batch-failed', message: 'Given up: it can no longer reach the chain' },
+};
+
+export function close(engine: Engine, job: Job, status: 'done' | 'failed', ending: Ending = ENDINGS[status]): void {
   job.status = status;
   engine.store.saveJob(job);
   engine.log('info', `job-${status}`, { kind: job.kind, txId: job.txId });
+  const params = { kind: job.kind, txId: job.txId };
+  engine.trace.did(`job-${status}`, `${job.kind} ${job.txId} is ${status === 'done' ? 'done' : 'given up'}`, params, job.txId);
+  engine.trace.batch(job.txId, ending.code, ending.message);
 }

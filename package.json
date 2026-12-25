@@ -13,8 +13,8 @@
   },
   "packageManager": "pnpm@11.5.0",
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p src/console-ui && node -e \"fs.cpSync('src/console-ui/static', 'dist/console', { recursive: true })\"",
+    "typecheck": "tsc -p tsconfig.json && tsc -p src/console-ui --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
     "test:docker": "DOCKER_TEST=1 vitest run test/deploy.test.ts",

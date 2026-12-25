@@ -1,8 +1,9 @@
 import { join } from 'node:path';
 import { Global, Inject, Injectable, Module, type OnModuleDestroy } from '@nestjs/common';
-import { redactor, type Config } from '../config.ts';
+import type { Config } from '../config.ts';
+import type { Text } from '../console/contract.ts';
 import type { BatcherCore } from '../ports.ts';
-import { BATCHER_CORE, CONFIG, DELIVERY_FAILURES, OPERATOR_WARNINGS } from '../tokens.ts';
+import { BATCHER_CORE, CONFIG, DELIVERY_FAILURES, OPERATOR_WARNINGS, REDACT, SETTING_WARNINGS } from '../tokens.ts';
 import { openDeliveryFailures, type DeliveryFailures } from './failures.ts';
 import { createWebhookSender, type WebhookSender } from './sender.ts';
 
@@ -15,8 +16,8 @@ export class Webhook implements OnModuleDestroy {
     @Inject(CONFIG) config: Config,
     @Inject(DELIVERY_FAILURES) failures: DeliveryFailures | null,
     @Inject(BATCHER_CORE) core: BatcherCore,
+    @Inject(REDACT) redact: (text: string) => string,
   ) {
-    const redact = redactor(config);
     this.sender =
       config.webhook && failures
         ? createWebhookSender({
@@ -35,6 +36,10 @@ export class Webhook implements OnModuleDestroy {
 
   /** As soon as the service is told to stop: nothing new is sent while requests drain. */
   async onModuleDestroy(): Promise<void> {
+    await this.stop();
+  }
+
+  async stop(): Promise<void> {
     await this.sender?.stop();
   }
 }
@@ -51,8 +56,11 @@ export class Webhook implements OnModuleDestroy {
     },
     {
       provide: OPERATOR_WARNINGS,
-      inject: [DELIVERY_FAILURES],
-      useFactory: (failures: DeliveryFailures | null) => () => failures?.warnings() ?? [],
+      inject: [DELIVERY_FAILURES, SETTING_WARNINGS],
+      useFactory: (failures: DeliveryFailures | null, settings: () => Text[]) => () => [
+        ...(failures?.warnings() ?? []),
+        ...settings(),
+      ],
     },
   ],
   exports: [Webhook, DELIVERY_FAILURES, OPERATOR_WARNINGS],

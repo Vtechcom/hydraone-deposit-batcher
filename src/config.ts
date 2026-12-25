@@ -1,5 +1,6 @@
-// Every setting of the service, read once at start (spec §6.1, §9.4). A wrong or missing
-// setting stops the process with its name. A value never appears in an error.
+// Every setting of the service and the check of it (spec §6.1, §9.4). A wrong or missing setting
+// stops the start with its name. A value never appears in an error. The console's stored values
+// are checked by the same code, put on top of the environment (settings/resolve.ts).
 
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
@@ -51,12 +52,68 @@ export interface Config {
   rateLimit: { ipPerMinute: number; addressPerMinute: number };
   /** Swagger at /docs. */
   docs: boolean;
+  /** The console at /admin; null leaves it off. */
+  admin: { password: string } | null;
+  /** Every value stored on the console is left out. */
+  ignoreStored: boolean;
+  /** Origins the console may point at beside those of the environment. */
+  consoleOrigins: string[];
 }
 
+/** The origin of an address, with `ws` and `wss` counted as `http` and `https`; null when it has none. */
+export function webOrigin(value: string): string | null {
+  if (!URL.canParse(value)) return null;
+  const url = new URL(value);
+  const protocol = url.protocol === 'ws:' ? 'http:' : url.protocol === 'wss:' ? 'https:' : url.protocol;
+  return protocol === 'http:' || protocol === 'https:' ? `${protocol}//${url.host}` : null;
+}
+
+/** `CONSOLE_ALLOWED_ORIGINS`: origins separated by commas, with TLS unless they are of this machine. */
+export function parseAllowedOrigins(text: string | undefined): { origins: string[]; wrong: boolean } {
+  const origins: string[] = [];
+  let wrong = false;
+  for (const entry of (text ?? '').split(',').map((part) => part.trim())) {
+    if (!entry) continue;
+    const origin = webOrigin(entry);
+    const url = origin === null ? null : new URL(entry);
+    const bare = url !== null && url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password;
+    if (bare && (origin!.startsWith('https:') || isLoopback(url.hostname))) origins.push(origin!);
+    else wrong = true;
+  }
+  return { origins, wrong };
+}
+
+/** The numbers with a default: what `loadConfig` takes, and what the console shows. */
+export const INTEGERS = {
+  PORT: { fallback: 3000, min: 1, max: 65535 },
+  L1_REQUESTS_PER_SECOND: { fallback: 4, min: 1, max: 1000 },
+  WITHDRAWALS_PER_DAY: { fallback: 10, min: 1, max: 100_000 },
+  WITHDRAWAL_BATCHES_BURST: { fallback: 6, min: 1, max: 1000 },
+  WITHDRAWAL_BATCH_REFILL_SECONDS: { fallback: 300, min: 1, max: 86_400 },
+  DEPOSIT_STALL_SECONDS: { fallback: 600, min: 60, max: 86_400 },
+  DEPOSIT_WINDOW_SECONDS: { fallback: 3600, min: 60, max: 7000 },
+  CONFIRMATION_BLOCKS: { fallback: 3, min: 0, max: 1000 },
+  RATE_LIMIT_IP_PER_MINUTE: { fallback: 300, min: 1, max: 100_000 },
+  RATE_LIMIT_ADDRESS_PER_MINUTE: { fallback: 10, min: 1, max: 100_000 },
+} as const;
+
+export const AMOUNTS = {
+  MAX_DEPOSIT_LOVELACE: { fallback: 500_000_000n, min: 3_000_000n },
+  NODE_WALLET_PAUSE_BELOW_LOVELACE: { fallback: 10_000_000n, min: 0n },
+  NODE_WALLET_WARN_BELOW_LOVELACE: { fallback: 30_000_000n, min: 0n },
+  HEAD_COLLATERAL_LOVELACE: { fallback: 3_000_000n, min: 0n },
+} as const;
+
+export const defaultWarnBelow = (pauseBelow: bigint): bigint => (pauseBelow * 3n) / 2n;
+
 export class ConfigError extends Error {
+  /** Each starts with the name of the variable it is about. */
+  readonly problems: string[];
+
   constructor(problems: string[]) {
     super(`Configuration error: ${problems.join('; ')}`);
     this.name = 'ConfigError';
+    this.problems = problems;
   }
 }
 
@@ -143,7 +200,8 @@ function reader(env: Env, readSecretFile: ReadSecretFile) {
     return value;
   };
 
-  const integer = (name: string, fallback: number, min: number, max: number): number => {
+  const integer = (name: keyof typeof INTEGERS): number => {
+    const { fallback, min, max } = INTEGERS[name];
     const value = optional(name);
     if (value === undefined) return fallback;
     const number = /^\d{1,9}$/.test(value) ? Number(value) : NaN;
@@ -172,8 +230,11 @@ function reader(env: Env, readSecretFile: ReadSecretFile) {
   const l1 = () => ({
     url: url('L1_API_URL', required('L1_API_URL'), ['http:', 'https:']),
     apiKey: requiredSecret('L1_API_KEY'),
-    requestsPerSecond: integer('L1_REQUESTS_PER_SECOND', 4, 1, 1000),
+    requestsPerSecond: integer('L1_REQUESTS_PER_SECOND'),
   });
+
+  /** A group of amounts with a default. */
+  const amount = (name: keyof typeof AMOUNTS): bigint => lovelace(name, AMOUNTS[name].fallback, AMOUNTS[name].min);
 
   /** The compiled validator and the parameters it is deployed with. */
   const contract = () => ({
@@ -190,12 +251,14 @@ function reader(env: Env, readSecretFile: ReadSecretFile) {
     problems,
     optional,
     required,
+    secret,
     requiredSecret,
     signingKey,
     matching,
     url,
     integer,
     lovelace,
+    amount,
     network,
     l1,
     contract,
@@ -203,11 +266,11 @@ function reader(env: Env, readSecretFile: ReadSecretFile) {
   };
 }
 
-const readFile: ReadSecretFile = (path) => readFileSync(path, 'utf8');
+export const readFile: ReadSecretFile = (path) => readFileSync(path, 'utf8');
 
 export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile): Config {
   const read = reader(env, readSecretFile);
-  const { problems, optional, required, requiredSecret, matching, url, integer, lovelace } = read;
+  const { problems, optional, required, requiredSecret, matching, url, integer, lovelace, amount } = read;
 
   const network = read.network();
   const hydra = {
@@ -238,7 +301,7 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
   // given back (spec §6).
   const depositFeeLovelace = /^\d+$/.test(fee) ? BigInt(fee) : 0n;
   const pauseBelow = lovelace('PAUSE_BELOW_LOVELACE', defaultPauseBelow(depositFeeLovelace));
-  const warnBelow = lovelace('WARN_BELOW_LOVELACE', (pauseBelow * 3n) / 2n);
+  const warnBelow = lovelace('WARN_BELOW_LOVELACE', defaultWarnBelow(pauseBelow));
   const reference = matching(
     'SCRIPT_REFERENCE',
     optional('SCRIPT_REFERENCE') ?? '',
@@ -247,7 +310,7 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
   );
 
   // Less than the smallest deposit would be an order no batch takes.
-  const headCollateral = lovelace('HEAD_COLLATERAL_LOVELACE', 3_000_000n);
+  const headCollateral = amount('HEAD_COLLATERAL_LOVELACE');
   if (headCollateral !== 0n && headCollateral < MIN_DEPOSIT) {
     problems.push(`HEAD_COLLATERAL_LOVELACE must be 0 or at least ${MIN_DEPOSIT}`);
   }
@@ -288,11 +351,33 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     problems.push('TRUSTED_PROXY_HEADER must be a header name');
   }
 
+  // The console is off unless it has a password.
+  const password = read.secret('ADMIN_PASSWORD');
+  if (password !== undefined && password !== '' && password.length < 16) {
+    problems.push('ADMIN_PASSWORD must have at least 16 characters');
+  }
+  const fromEnv = matching(
+    'SETTINGS_FROM_ENV',
+    optional('SETTINGS_FROM_ENV') ?? '',
+    /^(true|false)$/,
+    'true or false',
+  );
+
+  const allowed = parseAllowedOrigins(optional('CONSOLE_ALLOWED_ORIGINS'));
+  if (allowed.wrong) {
+    problems.push(
+      'CONSOLE_ALLOWED_ORIGINS must list origins such as https://node.example.com, separated by commas: no path, and http:// or ws:// only for this machine',
+    );
+  }
+
   // Off in production unless asked for.
   const docs = matching('SWAGGER_ENABLED', optional('SWAGGER_ENABLED') ?? '', /^(true|false)$/, 'true or false');
 
   return read.check({
-    port: integer('PORT', 3000, 1, 65535),
+    admin: password ? { password } : null,
+    ignoreStored: fromEnv === 'true',
+    consoleOrigins: allowed.origins,
+    port: integer('PORT'),
     docs: docs ? docs === 'true' : optional('NODE_ENV') !== 'production',
     dataDir: optional('DATA_DIR') ?? './data',
     network,
@@ -301,26 +386,26 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     batcherSigningKey,
     operatorKeyHash,
     depositFeeLovelace,
-    maxDeposit: lovelace('MAX_DEPOSIT_LOVELACE', 500_000_000n, 3_000_000n),
+    maxDeposit: amount('MAX_DEPOSIT_LOVELACE'),
     pauseBelow,
     warnBelow,
-    nodeWalletPauseBelow: lovelace('NODE_WALLET_PAUSE_BELOW_LOVELACE', 10_000_000n),
-    nodeWalletWarnBelow: lovelace('NODE_WALLET_WARN_BELOW_LOVELACE', 30_000_000n),
-    withdrawalsPerDay: integer('WITHDRAWALS_PER_DAY', 10, 1, 100_000),
+    nodeWalletPauseBelow: amount('NODE_WALLET_PAUSE_BELOW_LOVELACE'),
+    nodeWalletWarnBelow: amount('NODE_WALLET_WARN_BELOW_LOVELACE'),
+    withdrawalsPerDay: integer('WITHDRAWALS_PER_DAY'),
     headCollateral,
-    withdrawalBatchesBurst: integer('WITHDRAWAL_BATCHES_BURST', 6, 1, 1000),
-    withdrawalBatchRefillSeconds: integer('WITHDRAWAL_BATCH_REFILL_SECONDS', 300, 1, 86_400),
-    depositStallSeconds: integer('DEPOSIT_STALL_SECONDS', 600, 60, 86_400),
-    depositWindowSeconds: integer('DEPOSIT_WINDOW_SECONDS', 3600, 60, 7000),
-    confirmationBlocks: integer('CONFIRMATION_BLOCKS', 3, 0, 1000),
+    withdrawalBatchesBurst: integer('WITHDRAWAL_BATCHES_BURST'),
+    withdrawalBatchRefillSeconds: integer('WITHDRAWAL_BATCH_REFILL_SECONDS'),
+    depositStallSeconds: integer('DEPOSIT_STALL_SECONDS'),
+    depositWindowSeconds: integer('DEPOSIT_WINDOW_SECONDS'),
+    confirmationBlocks: integer('CONFIRMATION_BLOCKS'),
     scriptReference: reference || null,
     ...read.contract(),
     controlPlane,
     webhook,
     trustedProxyHeader: proxyHeader,
     rateLimit: {
-      ipPerMinute: integer('RATE_LIMIT_IP_PER_MINUTE', 300, 1, 100_000),
-      addressPerMinute: integer('RATE_LIMIT_ADDRESS_PER_MINUTE', 10, 1, 100_000),
+      ipPerMinute: integer('RATE_LIMIT_IP_PER_MINUTE'),
+      addressPerMinute: integer('RATE_LIMIT_ADDRESS_PER_MINUTE'),
     },
   });
 }
@@ -336,29 +421,71 @@ export function loadOperatorConfig(env: Env, readSecretFile: ReadSecretFile = re
   });
 }
 
-/** The part of the configuration the core runs on. */
+/**
+ * The part of the configuration the core runs on. A view and not a copy: each value is read from
+ * `config` when it is asked for, so that a setting changed while running takes hold.
+ */
 export function coreConfig(config: Config): CoreConfig {
+  const batcher = loadSigner(config.batcherSigningKey, 'BATCHER_SIGNING_KEY');
   return {
-    nodeUrl: config.hydra.url,
-    nodeToken: config.hydra.token,
-    l1Url: config.l1.url,
-    l1Key: config.l1.apiKey,
-    l1RequestsPerSecond: config.l1.requestsPerSecond,
-    batcher: loadSigner(config.batcherSigningKey, 'BATCHER_SIGNING_KEY'),
-    operator: config.operatorKeyHash,
-    depositFee: config.depositFeeLovelace,
-    maxDeposit: config.maxDeposit,
-    pauseBelow: config.pauseBelow,
-    warnBelow: config.warnBelow,
-    nodeWalletPauseBelow: config.nodeWalletPauseBelow,
-    nodeWalletWarnBelow: config.nodeWalletWarnBelow,
-    withdrawalsPerDay: config.withdrawalsPerDay,
-    headCollateral: config.headCollateral,
-    withdrawalBurst: config.withdrawalBatchesBurst,
-    withdrawalRefillMs: config.withdrawalBatchRefillSeconds * 1000,
-    depositStallMs: config.depositStallSeconds * 1000,
-    depositWindowMs: config.depositWindowSeconds * 1000,
-    confirmationBlocks: config.confirmationBlocks,
+    batcher,
+    get nodeUrl() {
+      return config.hydra.url;
+    },
+    get nodeToken() {
+      return config.hydra.token;
+    },
+    get l1Url() {
+      return config.l1.url;
+    },
+    get l1Key() {
+      return config.l1.apiKey;
+    },
+    get l1RequestsPerSecond() {
+      return config.l1.requestsPerSecond;
+    },
+    get operator() {
+      return config.operatorKeyHash;
+    },
+    get depositFee() {
+      return config.depositFeeLovelace;
+    },
+    get maxDeposit() {
+      return config.maxDeposit;
+    },
+    get pauseBelow() {
+      return config.pauseBelow;
+    },
+    get warnBelow() {
+      return config.warnBelow;
+    },
+    get nodeWalletPauseBelow() {
+      return config.nodeWalletPauseBelow;
+    },
+    get nodeWalletWarnBelow() {
+      return config.nodeWalletWarnBelow;
+    },
+    get withdrawalsPerDay() {
+      return config.withdrawalsPerDay;
+    },
+    get headCollateral() {
+      return config.headCollateral;
+    },
+    get withdrawalBurst() {
+      return config.withdrawalBatchesBurst;
+    },
+    get withdrawalRefillMs() {
+      return config.withdrawalBatchRefillSeconds * 1000;
+    },
+    get depositStallMs() {
+      return config.depositStallSeconds * 1000;
+    },
+    get depositWindowMs() {
+      return config.depositWindowSeconds * 1000;
+    },
+    get confirmationBlocks() {
+      return config.confirmationBlocks;
+    },
     ...(config.scriptReference !== null && { scriptReference: config.scriptReference }),
     dataDir: config.dataDir,
     blueprintPath: config.blueprintPath,
@@ -367,7 +494,7 @@ export function coreConfig(config: Config): CoreConfig {
 }
 
 /** `hostname` as `URL` gives it. */
-const isLoopback = (hostname: string) =>
+export const isLoopback = (hostname: string) =>
   hostname === 'localhost' || hostname === '[::1]' || (isIP(hostname) === 4 && hostname.startsWith('127.'));
 
 /** What is allowed but should be known, said once at start. Variable names only. */
@@ -387,9 +514,9 @@ export function startNotices(config: Config): string[] {
     );
 }
 
-/** Removes the secrets of the configuration from a text that goes to the log. */
-export function redactor(config: Config): (text: string) => string {
-  const secrets = [
+/** What of a configuration must not reach a log, an answer or the history. */
+function secretsOf(config: Config): (string | undefined)[] {
+  return [
     config.hydra.token,
     config.hydra.url,
     config.l1.apiKey,
@@ -400,9 +527,33 @@ export function redactor(config: Config): (text: string) => string {
     config.controlPlane?.secret,
     config.webhook?.secret,
     config.webhook?.url,
-  ]
-    .filter((value): value is string => value !== undefined && value.length >= 6)
+    config.admin?.password,
+  ];
+}
+
+export interface Redactor {
+  redact: (text: string) => string;
+  /** More to take out; what was learned before stays so. */
+  learn: (config: Config) => void;
+}
+
+export function createRedactor(): Redactor {
+  const known = new Set<string>();
+  let secrets: string[] = [];
+  const learnValues = (values: readonly (string | undefined)[]) => {
+    for (const value of values) if (value !== undefined && value.length >= 6) known.add(value);
     // Longest first, so that a secret inside another does not leave the rest of it.
-    .sort((a, b) => b.length - a.length);
-  return (text) => secrets.reduce((out, value) => out.replaceAll(value, '[redacted]'), text);
+    secrets = [...known].sort((a, b) => b.length - a.length);
+  };
+  return {
+    redact: (text) => secrets.reduce((out, value) => out.replaceAll(value, '[redacted]'), text),
+    learn: (config) => learnValues(secretsOf(config)),
+  };
+}
+
+/** Removes the secrets of the configuration from a text that goes to the log. */
+export function redactor(config: Config): (text: string) => string {
+  const { redact, learn } = createRedactor();
+  learn(config);
+  return redact;
 }

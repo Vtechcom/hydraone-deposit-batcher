@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import { ScriptFailed } from '../src/core/evaluate.ts';
 import { C, msToSlot, slotToMs, type Utxo } from '../src/core/ledger.ts';
+import { feeless, headCharges } from '../src/core/head/fees.ts';
+import type { HeadApi } from '../src/core/head/api.ts';
 import { TxTooLarge } from '../src/core/tx/build.ts';
 import {
   buildBatchDeposit,
@@ -129,6 +131,18 @@ describe('batch withdrawal', () => {
     expect(outputs(tx.cbor).map((o) => o.lovelace).sort()).toEqual([ada(2), ada(3), ada(4)].sort());
     const required = C.Transaction.from_hex(tx.cbor).body().required_signers()!;
     expect(required.get(0).to_hex()).toBe(batcher.keyHash);
+  });
+
+  it('never gets a fee into the head, whatever its parameters say', async () => {
+    // Preprod's own parameters charge for everything.
+    expect(headCharges(params)).toEqual(['txFeePerByte', 'txFeeFixed', 'executionUnitPrices', 'minFeeRefScriptCostPerByte']);
+    const built = buildHeadWithdraw({ script, params, batcher: batcher.keyHash, orders: orders(), collateral: collateral(), validTo });
+    expect(built.fee).toBe(0n);
+    // One that has a fee is not passed on to the node.
+    const paid = buildL1Withdraw({ referenceScript: referenceScript(), params, wallet: feeWallet(), orders: orders(), validTo });
+    const node = feeless({} as HeadApi);
+    await expect(node.submit(paid.cbor)).rejects.toThrow('never sent into a head');
+    await expect(node.decommit(paid.cbor)).rejects.toThrow('never sent into a head');
   });
 
   it('pays them on L1 from the fee wallet when the head is closed', () => {
