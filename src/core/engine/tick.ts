@@ -73,7 +73,7 @@ async function readWorld(engine: Engine): Promise<World> {
     } catch (error) {
       if (!(error instanceof HeadUnavailable)) throw error;
       // Layer 1 work, refunds and recoveries among it, goes on without the head.
-      warn(engine, 'head-api', error.message);
+      warn(engine, 'head-api', error.message, { reason: error.message });
       engine.trace.fail('head-unreadable', error.message, { reason: error.message });
     }
   }
@@ -101,12 +101,13 @@ async function readMoney(engine: Engine, world: World): Promise<boolean> {
       ahead > 300 || ahead < -120
         ? `this machine's clock and the chain differ by ${ahead} seconds; set the clock`
         : null,
+      { seconds: ahead },
     );
   }
   if (!fresh(engine, engine.read.wallet, busy ? 0 : WALLET_IDLE_MS)) {
     engine.read.wallet = { at: engine.now(), value: await engine.chain.utxos(engine.batcher.address) };
     engine.trace.why('money-read', 'read the fee wallet');
-  } else engine.trace.why('money-read', 'nothing is going on: the fee wallet is read every five minutes');
+  } else engine.trace.why('money-cached', 'nothing is going on: the fee wallet is read every five minutes');
   world.wallet = engine.read.wallet!.value;
   const keyHash = world.head.nodeKeyHash;
   const node = engine.read.nodeWallet;
@@ -135,7 +136,7 @@ async function readHeadParams(engine: Engine): Promise<ProtocolParams | null> {
     return value;
   } catch (error) {
     if (!(error instanceof HeadUnavailable)) throw error;
-    warn(engine, 'head-api', error.message);
+    warn(engine, 'head-api', error.message, { reason: error.message });
     return null;
   }
 }
@@ -153,7 +154,9 @@ async function referenceScript(engine: Engine, world: World): Promise<Utxo | nul
     const { txHash, index } = parseRef(override);
     const output = (await engine.chain.transaction(txHash))?.outputs[index];
     const good = output && output.consumedBy === null && output.refScriptHash === hash;
-    warn(engine, 'reference-script', good ? null : 'SCRIPT_REFERENCE does not hold the validator of this service');
+    warn(engine, 'reference-script', good ? null : 'SCRIPT_REFERENCE does not hold the validator of this service', {
+      variable: 'SCRIPT_REFERENCE',
+    });
     const value = good ? { ...output, refScript: cbor } : null;
     engine.read.reference = { at: engine.now(), value };
     if (good) engine.trace.why('reference-present', 'the validator is published');
@@ -213,70 +216,62 @@ function survey(engine: Engine, world: World): void {
     warn(engine, 'head-fees', charged.length ? headChargesWarning(charged) : null, { parameters: charged.join(', ') });
   }
   if (world.head.status === 'Open') {
-    warn(engine, 'deposit-timing', depositTiming(engine.script, world.head, engine.settings.depositWindowMs));
+    const timing = depositTiming(engine.script, world.head, engine.settings.depositWindowMs);
+    warn(engine, 'deposit-timing', timing, { reason: timing ?? '' });
   }
   const { head, settings } = { head: world.head, settings: engine.settings };
   const node = engine.read.nodeWallet?.lovelace;
-  warn(
-    engine,
-    'node-wallet',
-    node === undefined
-      ? head.status === 'Open'
-        ? 'the node did not name its Cardano key: its wallet, which pays increments and decrements, is not watched'
-        : null
-      : nodeWalletLow(engine)
-        ? `the node's wallet holds ${node} lovelace, under ${settings.nodeWalletPauseBelow}: deposits are paused`
-        : node < settings.nodeWalletWarnBelow
-          ? `the node's wallet holds ${node} lovelace, under ${settings.nodeWalletWarnBelow}`
-          : null,
-    node === undefined
-      ? {}
-      : {
-          free: String(node),
-          pauseBelow: String(settings.nodeWalletPauseBelow),
-          warnBelow: String(settings.nodeWalletWarnBelow),
-        },
-  );
-  warn(
-    engine,
-    'head',
-    head.status === 'Unreachable'
-      ? 'the head cannot be reached'
-      : head.status !== 'Open'
-        ? `the head is ${head.status}`
-        : head.synced
-          ? null
-          : 'the node is not in sync with the chain',
-  );
+  if (node === undefined) {
+    const unnamed = 'the node did not name its Cardano key: its wallet, which pays increments and decrements, is not watched';
+    warn(engine, 'node-wallet', head.status === 'Open' ? unnamed : null, {}, 'node-wallet-unknown');
+  } else {
+    // Only the level that is crossed: the console picks its sentence by what came.
+    const low = nodeWalletLow(engine);
+    const under = low ? settings.nodeWalletPauseBelow : settings.nodeWalletWarnBelow;
+    warn(
+      engine,
+      'node-wallet',
+      low || node < under
+        ? `the node's wallet holds ${node} lovelace, under ${under}${low ? ': deposits are paused' : ''}`
+        : null,
+      { free: String(node), [low ? 'pauseBelow' : 'warnBelow']: String(under) },
+    );
+  }
+  if (head.status !== 'Open') {
+    const what = head.status === 'Unreachable' ? 'the head cannot be reached' : `the head is ${head.status}`;
+    warn(engine, 'head', what, { status: head.status });
+  } else {
+    warn(engine, 'head', head.synced ? null : 'the node is not in sync with the chain', {}, 'head-not-synced');
+  }
   const free = spendableLovelace(world) - reservedLovelace(engine, world.params);
+  const paused = free < settings.pauseBelow;
+  const under = paused ? settings.pauseBelow : settings.warnBelow;
   warn(
     engine,
     'fee-wallet',
-    free < settings.pauseBelow
-      ? `the fee wallet has ${free} lovelace free, under ${settings.pauseBelow}: deposits are paused`
-      : free < settings.warnBelow
-        ? `the fee wallet has ${free} lovelace free, under ${settings.warnBelow}`
-        : null,
-    { free: String(free), pauseBelow: String(settings.pauseBelow), warnBelow: String(settings.warnBelow) },
+    paused || free < under
+      ? `the fee wallet has ${free} lovelace free, under ${under}${paused ? ': deposits are paused' : ''}`
+      : null,
+    { free: String(free), [paused ? 'pauseBelow' : 'warnBelow']: String(under) },
   );
   if (world.snapshot) {
     const held = world.snapshot.some((u) => u.address === engine.batcher.address && !u.hasAssets && !u.datum);
     // With a collateral to keep, the step that keeps it may have said more: left as it is.
     if (held || charged.length) warn(engine, 'head-collateral', null);
     else if (!settings.headCollateral || !engine.warnings.has('head-collateral')) {
-      warn(engine, 'head-collateral', NO_COLLATERAL);
+      warn(engine, 'head-collateral', NO_COLLATERAL, {}, 'collateral-waits');
     }
   }
 }
 
 function warnUnproven(engine: Engine): void {
   const lost = engine.store.openJobs('withdraw-head').filter((j) => j.data.unproven);
+  const txIds = lost.map((j) => j.txId).join(', ');
   warn(
     engine,
     'withdrawal-unproven',
-    lost.length
-      ? `no payout on L1 was found for ${lost.map((j) => j.txId).join(', ')}: nothing is reported for their orders`
-      : null,
+    lost.length ? `no payout on L1 was found for ${txIds}: nothing is reported for their orders` : null,
+    { txIds },
   );
 }
 
@@ -289,6 +284,7 @@ function warnStalled(engine: Engine): void {
       ? `the head has not taken ${stalled.join(', ')}; it is recovered with its fees after its deadline` +
           (stalled.length >= MAX_STALLED ? ': deposits are paused' : '')
       : null,
+    { count: stalled.length },
   );
 }
 
@@ -364,7 +360,7 @@ export async function tick(engine: Engine): Promise<Seen | null> {
     };
   } catch (error) {
     if (!(error instanceof ChainUnavailable) && !(error instanceof HeadUnavailable)) throw error;
-    warn(engine, error instanceof ChainUnavailable ? 'chain' : 'head-api', error.message);
+    warn(engine, error instanceof ChainUnavailable ? 'chain' : 'head-api', error.message, { reason: error.message });
     return null;
   } finally {
     engine.trace.end();
@@ -392,6 +388,7 @@ async function attempt(engine: Engine, what: string, work: () => Promise<void>):
     await engine.trace.step(what, work);
     warn(engine, what, null);
   } catch (error) {
-    warn(engine, what, (error as Error).message.slice(0, 300));
+    const reason = (error as Error).message.slice(0, 300);
+    warn(engine, what, reason, { step: what, reason }, 'step-failed');
   }
 }

@@ -285,7 +285,8 @@ export class Service implements ConsoleCore {
         if (!this.engine.stopping) this.#active = this.engine.store.lease(this.engine.holder, LEASE_MS);
       } catch (error) {
         this.engine.log('error', 'pass-failed', { reason: (error as Error).message.slice(0, 500) });
-        this.engine.warnings.set('loop', { code: 'loop', message: (error as Error).message.slice(0, 300) });
+        const reason = (error as Error).message.slice(0, 300);
+        this.engine.warnings.set('loop', { code: 'loop', message: reason, params: { reason } });
         return;
       }
       this.engine.warnings.delete('loop');

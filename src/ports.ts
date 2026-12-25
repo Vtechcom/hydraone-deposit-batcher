@@ -246,6 +246,8 @@ export interface OperatorWarning {
   message: string;
   /** What fills the message in, for the console to translate it. */
   params?: Text['params'];
+  /** The console's code, where one `code` here stands for more than one sentence. */
+  textCode?: string;
 }
 
 export interface OperatorStatus {

@@ -230,7 +230,7 @@ export async function keepCollateral(engine: Engine, world: World, referenceScri
     engine.trace.why('head-fees', 'no collateral is placed: the head charges fees');
   } else if (status === 'Open' && headId) {
     const missing = await place(engine, world, headId);
-    warn(engine, 'head-collateral', missing);
+    warn(engine, 'head-collateral', missing, {}, missing === null ? undefined : CODES.get(missing));
     if (missing !== null) engine.trace.why(CODES.get(missing) ?? 'collateral-waits', missing);
     else if (world.snapshot) engine.trace.why('collateral-present', 'the head holds the collateral');
     else engine.trace.why('head-unreadable', 'the head cannot be read');

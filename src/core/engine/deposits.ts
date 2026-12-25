@@ -140,7 +140,10 @@ function arrived(engine: Engine, world: World, order: JobOrder): boolean {
   const held = world.snapshot.find((u) => refOf(u) === order.head);
   if (!held) return true;
   const right = held.address === order.recipient && held.lovelace === BigInt(order.amount);
-  if (!right) warn(engine, 'deposit-mismatch', `the head holds something else than the deposit of ${order.ref}`);
+  if (!right) {
+    const { ref } = order;
+    warn(engine, 'deposit-mismatch', `the head holds something else than the deposit of ${ref}`, { ref });
+  }
   return right;
 }
 
@@ -358,9 +361,10 @@ async function alone(engine: Engine, job: Job, work: () => Promise<void>): Promi
     warn(engine, `job-${job.txId}`, null);
   } catch (error) {
     if (error instanceof ChainUnavailable) throw error;
-    const reason = `${job.kind} ${job.txId}: ${(error as Error).message.slice(0, 250)}`;
-    warn(engine, `job-${job.txId}`, reason);
-    engine.trace.fail('job-failed', reason, { kind: job.kind, txId: job.txId, reason: (error as Error).message.slice(0, 250) });
+    const reason = (error as Error).message.slice(0, 250);
+    const params = { kind: job.kind, txId: job.txId, reason };
+    warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${reason}`, params, 'job-failed');
+    engine.trace.fail('job-failed', `${job.kind} ${job.txId}: ${reason}`, params);
   }
 }
 
@@ -476,7 +480,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
       : no('deposits-stalled', 'the head has not taken two batches');
   }
   const timing = depositTiming(engine.script, head, engine.settings.depositWindowMs);
-  warn(engine, 'deposit-timing', timing);
+  warn(engine, 'deposit-timing', timing, { reason: timing ?? '' });
   if (timing) return no('deposit-timing', timing, { reason: timing });
   if (!world.snapshot || !world.headParams) return no('head-unreadable', 'the head cannot be read');
   if (headMinAdaTooLow(world)) return no('head-min-ada', "the head's utxoCostPerByte is below L1's");

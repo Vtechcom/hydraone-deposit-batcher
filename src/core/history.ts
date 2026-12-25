@@ -38,9 +38,12 @@ interface Last {
   idle: boolean;
 }
 
+/** A wallet read and one taken from the last reading are the same reason to do nothing. */
+const reason = (code: string): string => (code === 'money-cached' ? 'money-read' : code);
+
 /** What the reasons of a cycle are, without their figures: equal ones are folded into one row. */
 const signature = (steps: readonly Step[]): string =>
-  steps.map((s) => `${s.name}:${s.outcome}:${s.notes.map((n) => n.code).join(',')}`).join('|');
+  steps.map((s) => `${s.name}:${s.outcome}:${s.notes.map((n) => reason(n.code)).join(',')}`).join('|');
 
 const amountOf = (orders: readonly JobOrder[], field: 'amount' | 'fee' = 'amount'): bigint =>
   orders.reduce((sum, o) => sum + BigInt(o[field]), 0n);

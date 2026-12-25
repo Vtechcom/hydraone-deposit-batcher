@@ -2,9 +2,10 @@
 // first whose parameters all came is used. A code the page does not know, or one that comes
 // without what its sentences need, is shown with the service's own English.
 // `{name}` is a parameter as it is; `{name:form}` reads it as `ada` (lovelace), `seconds`, `tx`
-// (a transaction id), `kind` (of a batch) or `head` (a status of the head).
+// (a transaction id), `kind` (of a batch), `head` (a status of the head), `step` (a step of the
+// cycle) or `time` (milliseconds since 1970).
 
-import { ada, duration, short } from './format.ts';
+import { ada, duration, short, time } from './format.ts';
 import { label, lang } from './i18n.ts';
 import type { Text } from './types.ts';
 
@@ -72,7 +73,10 @@ const CODES: Record<string, Sentence[]> = {
   ),
   'deposit-batch-open': one('Deposit batch {txId:tx} is not finished', 'Lô nạp {txId:tx} chưa xong'),
   'deposits-stalled': one('The head has not taken two batches', 'Có hai lô mà head chưa nhận'),
-  'deposit-timing': one('{reason}', '{reason}'),
+  'deposit-timing': one(
+    "Deposits cannot be taken with the node's settings: {reason}",
+    'Không nhận được lệnh nạp với cấu hình hiện tại của node: {reason}',
+  ),
   'batch-does-not-fit': one(
     'No batch of the waiting orders fits the limits of the ledger',
     'Không ghép được lô nào từ các lệnh đang chờ mà nằm trong giới hạn của ledger',
@@ -125,6 +129,28 @@ const CODES: Record<string, Sentence[]> = {
     'Head chưa có collateral và ví phí không đủ để gửi vào: hãy nạp thêm ADA',
   ),
   'no-collateral': one('The head holds no collateral of the batcher', 'Head chưa có collateral của batcher'),
+
+  // ---- warnings of a part that failed; the reason after the colon is the service's own
+  'step-failed': one('The step "{step:step}" failed: {reason}', 'Bước "{step:step}" bị lỗi: {reason}'),
+  chain: one('The L1 API cannot be used: {reason}', 'Không dùng được L1 API: {reason}'),
+  'head-api': one('The head does not answer as it should: {reason}', 'Head không trả lời đúng cách: {reason}'),
+  loop: one('The last cycle failed: {reason}', 'Cycle gần nhất bị lỗi: {reason}'),
+  'reference-script': [
+    ['{variable} does not hold the validator of this service', '{variable} không chứa validator của dịch vụ này'],
+    ['The validator is not published yet; batches wait', 'Validator chưa được đăng lên chain; các lô phải chờ'],
+  ],
+  'deposit-mismatch': one(
+    'The head holds something else than the deposit of {ref}',
+    'Head đang giữ giá trị khác với khoản nạp của {ref}',
+  ),
+  'node-wallet-unknown': one(
+    'The node did not name its Cardano key: its wallet, which pays increments and decrements, is not watched',
+    'Node không cho biết khoá Cardano của nó: không theo dõi được ví trả phí increment và decrement',
+  ),
+  'settings-reverted': one(
+    'The service could not start with the new {names}. The values before are back.',
+    'Dịch vụ không khởi động được với {names} mới. Đã quay về giá trị trước đó.',
+  ),
 
   // ---- what happens to a batch, in a step (with its figures) and as a milestone (without)
   'batch-built': one('Built and signed', 'Đã dựng và ký'),
@@ -202,7 +228,13 @@ const CODES: Record<string, Sentence[]> = {
   'withdrawal-waits-block': one('Withdrawal {txId:tx} waits for blocks', 'Lô rút {txId:tx} đang chờ block'),
   'withdrawal-waits-head': one('Withdrawal {txId:tx} waits for the head', 'Lô rút {txId:tx} đang chờ head'),
   'withdrawal-waits-payout': one('Withdrawal {txId:tx} waits for its payout on L1', 'Lô rút {txId:tx} đang chờ khoản trả trên L1'),
-  'withdrawal-unproven': one('No payout of {txId:tx} was found on L1', 'Không tìm thấy khoản trả của {txId:tx} trên L1'),
+  'withdrawal-unproven': [
+    ['No payout of {txId:tx} was found on L1', 'Không tìm thấy khoản trả của {txId:tx} trên L1'],
+    [
+      'No payout on L1 was found for {txIds}: nothing is reported for their orders',
+      'Không tìm thấy khoản trả trên L1 của {txIds}: các lệnh trong đó không được báo hoàn thành',
+    ],
+  ],
 
   // ---- warnings
   standby: one('Another process holds the lease', 'Một tiến trình khác đang giữ quyền chạy'),
@@ -272,10 +304,16 @@ const CODES: Record<string, Sentence[]> = {
     "{count} withdrawals are waiting; the head's budget of decommits is used up",
     '{count} lệnh rút đang chờ; head đã dùng hết lượt decommit',
   ),
-  WEBHOOK_DELIVERY: one(
-    'Events not reported to HydraOne: {waiting} waiting to be sent again, {givenUp} given up',
-    'Sự kiện chưa báo được cho HydraOne: {waiting} đang chờ gửi lại, {givenUp} đã bỏ',
-  ),
+  WEBHOOK_DELIVERY: [
+    [
+      'Events not reported to HydraOne: {waiting} waiting to be sent again, {givenUp} given up in the last 7 days. Last failure, at {at:time}: {type} {txId:tx}, {reason}',
+      'Sự kiện chưa báo được cho HydraOne: {waiting} đang chờ gửi lại, {givenUp} đã bỏ trong 7 ngày qua. Lỗi gần nhất lúc {at:time}: {type} {txId:tx}, {reason}',
+    ],
+    [
+      'Events not reported to HydraOne: {waiting} waiting to be sent again, {givenUp} given up in the last 7 days',
+      'Sự kiện chưa báo được cho HydraOne: {waiting} đang chờ gửi lại, {givenUp} đã bỏ trong 7 ngày qua',
+    ],
+  ],
 
   // ---- "Try the connection"
   'head-ok': one('The node of the head answers: the head is {status:head}', 'Node của head trả lời: head {status:head}'),
@@ -292,6 +330,8 @@ function read(value: string | number, form: string | undefined): string {
   if (form === 'tx') return short(String(value));
   if (form === 'kind') return label('kind', String(value));
   if (form === 'head') return label('head', String(value));
+  if (form === 'step') return label('step', String(value));
+  if (form === 'time') return time(Number(value));
   return String(value);
 }
 

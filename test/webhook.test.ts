@@ -141,6 +141,14 @@ describe('webhook', () => {
     expect(failures.warnings()).toEqual([
       {
         code: 'WEBHOOK_DELIVERY',
+        params: {
+          waiting: 1,
+          givenUp: 1,
+          reason: 'HTTP 422',
+          type: 'bridge.deposited',
+          txId: 'cd'.repeat(32),
+          at: Date.parse('2027-01-01T00:01:00.001Z'),
+        },
         message:
           'Events not reported to HydraOne: 1 waiting to be sent again, 1 given up in the last 7 days. ' +
           `Last failure: HTTP 422, bridge.deposited ${'cd'.repeat(32)}, 2027-01-01T00:01:00.001Z.`,

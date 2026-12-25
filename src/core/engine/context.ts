@@ -179,13 +179,20 @@ export const RESEND_MS = 30_000;
 export const EXPIRY_MARGIN_SLOTS = 60;
 export const LEASE_MS = 30_000;
 
-export function warn(engine: Engine, code: string, message: string | null, params: Params = {}): void {
+/** `textCode` for the console, where one code stands for more than one sentence. */
+export function warn(
+  engine: Engine,
+  code: string,
+  message: string | null,
+  params: Params = {},
+  textCode?: string,
+): void {
   if (message === null) {
     engine.warnings.delete(code);
     return;
   }
   if (engine.warnings.get(code)?.message !== message) engine.log('warn', code, { message });
-  engine.warnings.set(code, { code, message, params });
+  engine.warnings.set(code, { code, message, params, ...(textCode !== undefined && { textCode }) });
 }
 
 export const inputsOf = (cbor: string): string[] => {

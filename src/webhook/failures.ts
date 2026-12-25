@@ -59,6 +59,14 @@ export function openDeliveryFailures(path: string, now: () => number = Date.now)
       return [
         {
           code: 'WEBHOOK_DELIVERY',
+          params: {
+            waiting,
+            givenUp: given_up,
+            reason: latest.reason,
+            type: latest.type,
+            txId: latest.tx_hash,
+            at: latest.failed_at,
+          },
           message:
             `Events not reported to HydraOne: ${waiting} waiting to be sent again, ` +
             `${given_up} given up in the last ${GIVEN_UP_DAYS} days. ` +

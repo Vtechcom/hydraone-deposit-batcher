@@ -190,12 +190,14 @@ const query = <T>(schema: z.ZodType<T>, request: Request): T =>
 
 // ---- the overview ------------------------------------------------------------------------------
 
-/** A warning's code is stable: the transaction it is about is a parameter. */
-function warningText(warning: OperatorWarning | Text): Text {
-  const job = /^job-([0-9a-f]{64})$/.exec(warning.code);
-  if (job) return text('job', warning.message, { txId: job[1]! });
-  // `WEBHOOK_DELIVERY` of the admin API, in the form of the others here.
-  return text(warning.code.toLowerCase().replaceAll('_', '-'), warning.message, warning.params ?? {});
+/** As the page translates it, with the secrets and any signed transaction taken out. */
+function warningText(warning: OperatorWarning | Text, redact: (value: string) => string): Text {
+  const clean = (value: string) => cutHex(redact(value));
+  const params = Object.entries(warning.params ?? {}).map(
+    ([name, value]) => [name, typeof value === 'string' ? clean(value) : value] as const,
+  );
+  const code = ('textCode' in warning ? warning.textCode : undefined) ?? warning.code;
+  return text(code, clean(warning.message), Object.fromEntries(params));
 }
 
 export function overviewOf(backend: ConsoleBackend, config: Config): Overview {
@@ -220,10 +222,7 @@ export function overviewOf(backend: ConsoleBackend, config: Config): Overview {
       node: wallet(snapshot.wallets.node),
       feePot: snapshot.wallets.feePot === null ? null : String(snapshot.wallets.feePot),
     },
-    warnings: [...snapshot.warnings, ...backend.warnings()].map((w) => {
-      const warning = warningText(w);
-      return { ...warning, message: cutHex(redact(warning.message)) };
-    }),
+    warnings: [...snapshot.warnings, ...backend.warnings()].map((warning) => warningText(warning, redact)),
     queue: snapshot.queue,
     openBatches: history.batches({ state: 'open', limit: 100 }).items,
     cycle: history.running(),

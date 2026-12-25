@@ -265,8 +265,9 @@ export async function followWithdrawals(engine: Engine, world: World): Promise<v
       // One job that fails must not stop the others.
       if (error instanceof ChainUnavailable) throw error;
       const reason = (error as Error).message.slice(0, 250);
-      warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${reason}`);
-      engine.trace.fail('job-failed', `${job.kind} ${job.txId}: ${reason}`, { kind: job.kind, txId: job.txId, reason });
+      const params = { kind: job.kind, txId: job.txId, reason };
+      warn(engine, `job-${job.txId}`, `${job.kind} ${job.txId}: ${reason}`, params, 'job-failed');
+      engine.trace.fail('job-failed', `${job.kind} ${job.txId}: ${reason}`, params);
     }
   }
 }
@@ -298,6 +299,7 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
     budget < 1 && waiting.length > BATCH_SIZE
       ? `${waiting.length} withdrawals are waiting; the head's budget of decommits is used up`
       : null,
+    { count: waiting.length },
   );
   if (!waiting.length) return no('no-withdrawals', 'no order is waiting');
   if (budget < 1) {
