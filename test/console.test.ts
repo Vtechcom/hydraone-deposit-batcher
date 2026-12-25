@@ -279,6 +279,7 @@ describe('the test of the L1 API', () => {
       ...{ max_tx_ex_steps: 'maxTxExSteps', price_mem: 'priceMem', price_step: 'priceStep' },
       ...{ coins_per_utxo_size: 'coinsPerUtxoByte', collateral_percent: 'collateralPercent' },
       ...{ max_collateral_inputs: 'maxCollateralInputs', min_fee_ref_script_cost_per_byte: 'refScriptFeePerByte' },
+      max_val_size: 'maxValueSize',
       protocol_major_ver: 'protocolMajor',
     };
     const parameters = {
