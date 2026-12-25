@@ -433,6 +433,15 @@ describe('the record of the cycles', () => {
     }
   });
 
+  it('folds cycles that fail alike into one row', async () => {
+    world = new World();
+    await world.ready();
+    world.chain.down = true;
+    await world.run(5);
+    const [failed] = world.service.history.cycles('error', undefined, 5).items;
+    expect([failed!.repeated, world.service.history.cycles('error', undefined, 5).items.length]).toEqual([6, 1]);
+  });
+
   it('keeps the fee a player signed when the published one goes up', async () => {
     world = new World();
     await world.ready();

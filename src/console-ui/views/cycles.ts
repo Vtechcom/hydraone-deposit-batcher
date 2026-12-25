@@ -72,7 +72,7 @@ export function cyclesView(filter: Filter): View {
                       badge(outcomeTone(row.outcome), t(`outcome.${row.outcome}`)),
                       duration(row.durationMs),
                       row.repeated > 1
-                        ? t('cy.idleRow', { count: row.repeated, time: time(row.lastAt) })
+                        ? t(row.outcome === 'failed' ? 'cy.failedRepeat' : 'cy.idleRow', { count: row.repeated, time: time(row.lastAt) })
                         : row.did.length
                           ? row.did.map((did) => h('span', { class: 'did' }, say(did)))
                           : t(row.outcome === 'failed' ? 'cy.failedRow' : 'cy.idle'),
@@ -118,7 +118,9 @@ export function cycleView(id: number, back: string): View {
                 badge(outcomeTone(cycle.outcome), t(`outcome.${cycle.outcome}`)),
                 h('span', { class: 'num' }, time(cycle.startedAt)),
                 h('span', { class: 'num' }, `${t('cy.duration')}: ${duration(cycle.durationMs)}`),
-                cycle.repeated > 1 ? h('span', null, t('cy.idleRow', { count: cycle.repeated, time: time(cycle.lastAt) })) : null,
+                cycle.repeated > 1
+                  ? h('span', null, t(cycle.outcome === 'failed' ? 'cy.failedRepeat' : 'cy.idleRow', { count: cycle.repeated, time: time(cycle.lastAt) }))
+                  : null,
               ),
               notes(cycle.did),
               timeline(cycle),

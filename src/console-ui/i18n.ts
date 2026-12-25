@@ -99,6 +99,7 @@ const STRINGS = {
   'cy.did': ['What it did', 'Việc đã làm'],
   'cy.idleRow': ['Nothing to do, {count} times in a row, last at {time}', 'Không có việc, {count} lần liên tiếp, lần cuối lúc {time}'],
   'cy.idle': ['Nothing to do', 'Không có việc'],
+  'cy.failedRepeat': ['A step failed, {count} times in a row, last at {time}', 'Có bước bị lỗi, {count} lần liên tiếp, lần cuối lúc {time}'],
   'cy.failedRow': ['A step failed. Open the cycle to see which.', 'Có bước bị lỗi. Mở cycle để xem.'],
   'cy.empty': ['No cycles to show', 'Không có cycle nào'],
   'cy.cycle': ['Cycle #{id}', 'Cycle #{id}'],

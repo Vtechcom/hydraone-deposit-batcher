@@ -35,8 +35,13 @@ type Row = Record<string, string | number | bigint | null>;
 interface Last {
   id: number;
   signature: string;
-  idle: boolean;
+  /** The outcome of a row that another cycle like it may be folded into; null for one that may not. */
+  folds: 'idle' | 'failed' | null;
 }
+
+/** A cycle that did nothing, failed or not, says no more the hundredth time than the first. */
+const folding = (outcome: string, worked: boolean): Last['folds'] =>
+  !worked && (outcome === 'idle' || outcome === 'failed') ? outcome : null;
 
 /** A wallet read and one taken from the last reading are the same reason to do nothing. */
 const reason = (code: string): string => (code === 'money-cached' ? 'money-read' : code);
@@ -97,11 +102,15 @@ export class History implements Recorder, HistoryReader {
       )
       .get() as Row;
     this.#nextId = Number(max['id']) + 1;
-    const last = store.database.prepare('SELECT id, signature, outcome FROM cycles ORDER BY id DESC LIMIT 1').get() as
-      | Row
-      | undefined;
+    const last = store.database
+      .prepare('SELECT id, signature, outcome, worked FROM cycles ORDER BY id DESC LIMIT 1')
+      .get() as Row | undefined;
     this.#last = last
-      ? { id: Number(last['id']), signature: last['signature'] as string, idle: last['outcome'] === 'idle' }
+      ? {
+          id: Number(last['id']),
+          signature: last['signature'] as string,
+          folds: folding(last['outcome'] as string, last['worked'] === 1),
+        }
       : null;
   }
 
@@ -132,8 +141,9 @@ export class History implements Recorder, HistoryReader {
     const outcome = failed ? 'failed' : worked ? 'worked' : 'idle';
     const key = signature(cycle.steps);
     const db = this.#store.database;
-    if (outcome === 'idle' && this.#last?.idle && this.#last.signature === key) {
-      // The only write of an idle cycle like the one before it.
+    const folds = folding(outcome, worked);
+    if (folds !== null && this.#last?.folds === folds && this.#last.signature === key) {
+      // The only write of a cycle like the one before it that did nothing either.
       const folded = db
         .prepare('UPDATE cycles SET repeated = repeated + 1, last_at = ?, duration_ms = ? WHERE id = ?')
         .run(cycle.startedAt, cycle.durationMs, this.#last.id);
@@ -160,7 +170,7 @@ export class History implements Recorder, HistoryReader {
       });
     });
     this.#nextId = current.id + 1;
-    this.#last = { id: current.id, signature: key, idle: outcome === 'idle' };
+    this.#last = { id: current.id, signature: key, folds };
     if (this.#now() - this.#prunedAt >= PRUNE_EVERY_MS) this.#prune();
   }
 

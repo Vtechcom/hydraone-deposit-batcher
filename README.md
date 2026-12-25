@@ -103,7 +103,7 @@ Never changeable on the page: the batcher's key (only its address is shown), `OP
 
 **Who gets in.** One password, a session of 12 hours in a cookie of the page alone, and every change checked to come from the page's own origin. Five wrong passwords within 15 minutes lock the address for 15 minutes. After 1000 wrong ones from all addresses in that time, only addresses that signed in before may try; they are remembered for 90 days as a keyed hash. Sessions end when the process restarts, so a changed password ends them all. Both limits are only as good as the address the service sees: behind a proxy `TRUSTED_PROXY_HEADER` has to be right, or all visitors count as one address and one person's guesses lock out everybody. With Cloudflare in front set it to `cf-connecting-ip`, and let the server be reached through Cloudflare only, or anyone can write that header and pass for any address. The page is served over plain HTTP by the service itself: put TLS in front, and preferably a second lock such as Cloudflare Access on `/admin`.
 
-**History.** Idle cycles with the same reasons are one row. Cycles are kept for 14 days and at most 20,000 with work.
+**History.** Cycles in a row that did nothing, idle or failed for the same reasons, are one row. Cycles are kept for 14 days and at most 20,000 with work.
 
 The page is in Vietnamese and English, light and dark, and loads nothing from anywhere else. How to work on it without a head or a chain is under [Development](#development).
 

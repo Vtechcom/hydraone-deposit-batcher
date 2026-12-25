@@ -47,7 +47,7 @@ export interface CycleRow {
   startedAt: number;
   durationMs: number | null;
   outcome: Outcome;
-  /** Idle cycles in a row are one row; 1 for the others. */
+  /** Cycles in a row that did nothing, idle or failed alike, are one row; 1 for the others. */
   repeated: number;
   /** Start of the last one of the row. */
   lastAt: number;
