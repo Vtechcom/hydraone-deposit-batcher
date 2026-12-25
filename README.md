@@ -36,7 +36,7 @@ A studio can run its own batcher next to its own head, from the same image. Its 
 
 ### What the operator prepares
 
-1. **A Hydra head on preprod** run with `--deposit-activation 10` and `--deposit-period 300`, and a token of its node with full rights. The head's `utxoCostPerByte` must not be below L1's, or the batcher takes no deposits.
+1. **A Hydra head on preprod** run with `--deposit-activation 10` and `--deposit-period 300`, and a token of its node with full rights. The head's `utxoCostPerByte` must not be below L1's, or the batcher takes no deposits. Its ledger parameters must [ask for no fee](#the-heads-parameters-no-fees).
 2. **A Blockfrost-compatible API of preprod** that says, at `/txs/{hash}/utxos`, which transaction spent an output (`consumed_by_tx`). The service cannot follow a deposit without it.
 3. **Two keys.** The **batcher** key lives on the server: it signs batches and pays their fees. The **operator** key collects the fees: only its hash goes to the server, never the key. Make both on your own machine, with Node 24 and this repository:
 
@@ -49,6 +49,21 @@ A studio can run its own batcher next to its own head, from the same image. Its 
    Each prints the key hash and the preprod address, never the key, and writes a cardano-cli signing key readable by you alone; an existing file is never written over. `keys show <file>` prints the same two again. On the server, `BATCHER_SIGNING_KEY` is the `cborHex` value in `batcher.skey` and `OPERATOR_KEY_HASH` is the key hash of the operator key. Keep `operator.skey` off the server.
 4. **ADA in the batcher's L1 wallet**, the address `keys new` printed for it: about 200 tADA. By default the operator is warned below 60 and no deposits are taken below 40.
 5. **ADA in the node's own wallet**, which pays the increments and decrements of the head: warned below 30, deposits paused below 10.
+
+### The head's parameters: no fees
+
+The file given to the node with `--ledger-protocol-parameters` must have all of these at 0:
+
+| Parameter | Value |
+| --- | --- |
+| `txFeePerByte` | 0 |
+| `txFeeFixed` | 0 |
+| `executionUnitPrices.priceMemory`, `executionUnitPrices.priceSteps` | 0 |
+| `minFeeRefScriptCostPerByte` | 0 |
+
+A fee paid inside a head leaves the head's UTxO set but stays locked in the head output on L1. A decrement takes out only what it pays, and a fanout demands that the head output holds exactly what is paid out, plus the burned tokens and the fixed overhead (`Head.hs` of hydra 2.5.0). After a single fee the head can no longer be fanned out, and the money in it cannot be taken out by closing it. The node's ledger accepts such a transaction without complaint. The parameter files that come with Hydra have all fees at 0.
+
+The batcher therefore never builds or relays a transaction with a fee into the head. While the head charges for anything, deposits are paused, new withdrawals and refunds in the head are refused before the player signs, orders already waiting are held, and a `head-fees` warning names the parameters. Set them to 0 and restart the node with the new file: the service notices by itself and carries on, with the orders that waited.
 
 The rest the service does itself from the batcher's wallet. It publishes the contract's reference script once, which holds about 16 ADA, unless `SCRIPT_REFERENCE` names one. And it keeps the collateral of withdrawals in the head: when the head has no ADA of the batcher's, it deposits 3 ADA (`HEAD_COLLATERAL_LOVELACE`) to the batcher's own address, paying the deposit fee like anybody. The collateral is not spent, so this happens once for a head.
 
@@ -132,7 +147,7 @@ Each secret can come from a file instead: `HYDRA_NODE_TOKEN_FILE`, `L1_API_KEY_F
 
 **State.** `GET /v1/info` says whether deposits are paused. With the HydraOne connection, the signed `GET /v1/admin/status` also gives the head's status, the balances of the fee wallet and the fee pot, the running batch and warnings.
 
-**When deposits are paused.** The batcher stops taking new deposits when the fee wallet or the node's wallet is below its limit, the node is not in sync, the head is not `Open`, the node's deposit period does not fit the contract, the head's `utxoCostPerByte` is below L1's, or two deposit batches are stalled. Withdrawals and refunds are still accepted. The logs and, if connected, the warnings of the status say which. Nothing needs to be done for players whose orders are waiting.
+**When deposits are paused.** The batcher stops taking new deposits when the fee wallet or the node's wallet is below its limit, the node is not in sync, the head is not `Open`, the node's deposit period does not fit the contract, the head's `utxoCostPerByte` is below L1's, the head [charges fees](#the-heads-parameters-no-fees), or two deposit batches are stalled. Withdrawals and refunds are still accepted, except by a head that charges fees. The logs and, if connected, the warnings of the status say which. Nothing needs to be done for players whose orders are waiting.
 
 **Collateral in the head.** While it is missing, withdrawals wait and the warnings of the status say `head-collateral`: that it is on its way, or that the fee wallet is too low to send it, in which case nothing is done until it is topped up. It is one deposit order for the batcher's own address, batched like any other, with no game, no history and no report to HydraOne. Never a second one while one is on its way, also after a restart or a lost database: the chain is read first, and a new database waits a few minutes for what the old one may have sent. A new head gets its own. An order that no batch took in time, because the head closed first, comes back to the fee wallet after `refund_after`. With `HEAD_COLLATERAL_LOVELACE=0`, deposit at least 1 ADA to the batcher's address through `POST /v1/deposits` yourself, signed with the batcher key.
 

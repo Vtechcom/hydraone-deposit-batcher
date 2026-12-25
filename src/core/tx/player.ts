@@ -63,7 +63,7 @@ export function buildWithdrawOrder(input: {
     signatures: 1,
     validTo: input.validTo,
     params: input.params,
-    zeroFee: true,
+    inHead: true,
   });
   return { ...tx, amount };
 }
@@ -95,6 +95,6 @@ export function buildRefund(input: {
     ...(input.validFrom !== undefined && { validFrom: input.validFrom }),
     validTo: input.validTo,
     params: input.params,
-    zeroFee: input.inHead,
+    inHead: input.inHead,
   });
 }

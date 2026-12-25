@@ -19,6 +19,7 @@ import {
   confirmed,
   depositTiming,
   depositWindow,
+  headIsFree,
   headMinAdaTooLow,
   nodeWalletLow,
   EXPIRY_MARGIN_SLOTS,
@@ -477,9 +478,10 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
   const timing = depositTiming(engine.script, head, engine.settings.depositWindowMs);
   warn(engine, 'deposit-timing', timing);
   if (timing) return no('deposit-timing', timing, { reason: timing });
-  if (!world.snapshot) return no('head-unreadable', 'the head cannot be read');
+  if (!world.snapshot || !world.headParams) return no('head-unreadable', 'the head cannot be read');
   if (headMinAdaTooLow(world)) return no('head-min-ada', "the head's utxoCostPerByte is below L1's");
   if (nodeWalletLow(engine)) return no('node-wallet-low', "the node's wallet is too low");
+  if (!headIsFree(world)) return no('head-fees', 'the head charges fees');
   const spendable = spendableLovelace(world) - reservedLovelace(engine, params);
   const low = () =>
     no('fee-wallet-low', `the fee wallet has ${spendable} lovelace free, and ${engine.settings.pauseBelow} are needed`, {

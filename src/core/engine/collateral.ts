@@ -16,6 +16,7 @@ import {
   confirmed,
   depositTiming,
   feeWallet,
+  headIsFree,
   headMinAdaTooLow,
   holdsLease,
   inFlight,
@@ -152,7 +153,8 @@ async function takeBack(engine: Engine, world: World, referenceScript: Utxo): Pr
 /** Places the order when the head lacks collateral. Returns what the operator should know. */
 async function place(engine: Engine, world: World, headId: string): Promise<string | null> {
   const { head, snapshot } = world;
-  if (!snapshot) return null;
+  // Nothing uses the collateral of a head that charges, and its own warning says why.
+  if (!snapshot || !headIsFree(world)) return null;
   if (snapshot.some((u) => u.address === engine.batcher.address && !u.hasAssets && u.datum === undefined)) return null;
   const coming = (atScript: readonly Utxo[]) =>
     inBatch(engine, headId) || ownOrders(engine, atScript).some((o) => takeable(engine, world, o));
@@ -222,7 +224,11 @@ export async function keepCollateral(engine: Engine, world: World, referenceScri
     return;
   }
   const { status, headId } = world.head;
-  if (status === 'Open' && headId) {
+  if (status === 'Open' && headId && world.headParams && !headIsFree(world)) {
+    // Nothing uses the collateral of a head that charges, and its own warning says why.
+    warn(engine, 'head-collateral', null);
+    engine.trace.why('head-fees', 'no collateral is placed: the head charges fees');
+  } else if (status === 'Open' && headId) {
     const missing = await place(engine, world, headId);
     warn(engine, 'head-collateral', missing);
     if (missing !== null) engine.trace.why(CODES.get(missing) ?? 'collateral-waits', missing);

@@ -158,20 +158,18 @@ function check(tx: Parsed, utxos: (ref: string) => Utxo | undefined, slot: numbe
     if (tx.fee > 0n && total * 100n < tx.fee * BigInt(p.collateralPercent)) throw refuse('InsufficientCollateral');
     if (!tx.collateral.length) throw refuse('NoCollateralInputs');
   }
-  if (p.minFeeA > 0) {
-    const refBytes = [...inputs, ...tx.references.map(resolve)].reduce((s, u) => s + (u.refScript?.length ?? 0) / 2, 0);
-    const refFee = refBytes
-      ? BigInt(
-          C.min_ref_script_fee(
-            refBytes,
-            C.UnitInterval.new(C.BigNum.from_str(String(p.refScriptFeePerByte)), C.BigNum.from_str('1')),
-          ).to_str(),
-        )
-      : 0n;
-    const units = [...tx.declared.values()].reduce((s, x) => s + x.mem * p.priceMem + x.steps * p.priceStep, 0);
-    const min = BigInt(p.minFeeA * tx.size + p.minFeeB + Math.ceil(units)) + refFee;
-    if (tx.fee < min) throw refuse(`FeeTooSmall ${tx.fee} < ${min}`);
-  }
+  const refBytes = [...inputs, ...tx.references.map(resolve)].reduce((s, u) => s + (u.refScript?.length ?? 0) / 2, 0);
+  const refFee = refBytes
+    ? BigInt(
+        C.min_ref_script_fee(
+          refBytes,
+          C.UnitInterval.new(C.BigNum.from_str(String(p.refScriptFeePerByte)), C.BigNum.from_str('1')),
+        ).to_str(),
+      )
+    : 0n;
+  const units = [...tx.declared.values()].reduce((s, x) => s + x.mem * p.priceMem + x.steps * p.priceStep, 0);
+  const min = BigInt(p.minFeeA * tx.size + p.minFeeB + Math.ceil(units)) + refFee;
+  if (tx.fee < min) throw refuse(`FeeTooSmall ${tx.fee} < ${min}`);
 }
 
 export class FakeChain implements ChainApi {
@@ -332,7 +330,8 @@ export class FakeChain implements ChainApi {
   }
 }
 
-const headParams: ProtocolParams = { ...preprod, minFeeA: 0, minFeeB: 0, priceMem: 0, priceStep: 0, refScriptFeePerByte: 0 };
+/** A head as it has to be: nothing costs a fee. */
+export const headParams: ProtocolParams = { ...preprod, minFeeA: 0, minFeeB: 0, priceMem: 0, priceStep: 0, refScriptFeePerByte: 0 };
 
 /** The node's Cardano key: its wallet pays increments and decrements. */
 export const nodeKey = signer('node');
@@ -345,6 +344,8 @@ export class FakeHead implements HeadApi {
   readonly snapshot = new Map<string, Utxo>();
   readonly pending = new Map<string, { commits: Commit[]; deadline: number; activated: boolean }>();
   decommitting: Utxo[] | null = null;
+  /** The node's ledger parameters; another set stands for a restart with them. */
+  ledger: ProtocolParams = headParams;
   readonly decommits: string[] = [];
   listener: (event: HeadEvent) => void = () => {};
   readonly chain: FakeChain;
@@ -437,7 +438,7 @@ export class FakeHead implements HeadApi {
     return [...this.snapshot.values(), ...unripe];
   }
   async params() {
-    return headParams;
+    return this.ledger;
   }
   async pendingDeposits() {
     return [...this.pending.keys()];
@@ -445,7 +446,7 @@ export class FakeHead implements HeadApi {
 
   #apply(cbor: string): Parsed {
     const tx = parse(cbor);
-    check(tx, (ref) => this.snapshot.get(ref), this.chain.slot, headParams);
+    check(tx, (ref) => this.snapshot.get(ref), this.chain.slot, this.ledger);
     return tx;
   }
 

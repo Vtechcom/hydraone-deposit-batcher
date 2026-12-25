@@ -5,6 +5,7 @@ import type { OperatorWarning } from '../../ports.ts';
 import { ChainUnavailable, SubmitRejected, type ChainApi, type TxOnChain } from '../chain/api.ts';
 import type { BatcherScript } from '../contract.ts';
 import type { HeadApi, HeadState, PaidOutput } from '../head/api.ts';
+import { headCharges } from '../head/fees.ts';
 import type { Signer } from '../keys.ts';
 import type { Params, Trace } from '../record.ts';
 import { ScriptFailed } from '../evaluate.ts';
@@ -130,6 +131,13 @@ export function depositTiming(script: BatcherScript, head: HeadState, windowMs: 
  */
 export const headMinAdaTooLow = (world: { params: ProtocolParams; headParams: ProtocolParams | null }): boolean =>
   world.headParams !== null && world.headParams.coinsPerUtxoByte < world.params.coinsPerUtxoByte;
+
+/**
+ * The head's parameters are known and ask for no fee. Only then is a transaction made in the
+ * head: the node would refuse one without the fee, and none is ever paid (head/fees.ts).
+ */
+export const headIsFree = (world: { headParams: ProtocolParams | null }): boolean =>
+  world.headParams !== null && headCharges(world.headParams).length === 0;
 
 /** True when the node's wallet is known to be too low to take another deposit. */
 export const nodeWalletLow = (engine: Engine): boolean =>

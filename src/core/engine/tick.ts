@@ -4,6 +4,7 @@
 import { ChainUnavailable } from '../chain/api.ts';
 import { enterpriseAddress } from '../address.ts';
 import { HeadUnavailable } from '../head/api.ts';
+import { headCharges, headChargesWarning } from '../head/fees.ts';
 import { msToSlot, parseRef, type ProtocolParams, type Utxo } from '../ledger.ts';
 import { readOrder } from '../contract.ts';
 import { buildReferenceScript } from '../tx/batch.ts';
@@ -119,11 +120,15 @@ async function readMoney(engine: Engine, world: World): Promise<boolean> {
   return busy;
 }
 
-/** The head's ledger parameters change rarely. */
+/**
+ * The head's ledger parameters change rarely. They are read again at once when the node says
+ * something changed, a restart included, and at every pass while the head charges.
+ */
 const HEAD_PARAMS_TTL_MS = 5 * 60 * 1000;
 
 async function readHeadParams(engine: Engine): Promise<ProtocolParams | null> {
-  if (engine.headParams && engine.now() - engine.headParams.at < HEAD_PARAMS_TTL_MS) return engine.headParams.value;
+  const known = engine.headParams;
+  if (known && !headCharges(known.value).length && engine.now() - known.at < HEAD_PARAMS_TTL_MS) return known.value;
   try {
     const value = await engine.head.params();
     engine.headParams = { at: engine.now(), value };
@@ -202,6 +207,11 @@ function survey(engine: Engine, world: World): void {
       ? "the head's utxoCostPerByte is below L1's: deposits are paused, as their outputs could not leave the head"
       : null,
   );
+  const charged = world.headParams ? headCharges(world.headParams) : [];
+  // Kept while an open head cannot be asked: what it was last known to charge still holds.
+  if (world.headParams || world.head.status !== 'Open') {
+    warn(engine, 'head-fees', charged.length ? headChargesWarning(charged) : null, { parameters: charged.join(', ') });
+  }
   if (world.head.status === 'Open') {
     warn(engine, 'deposit-timing', depositTiming(engine.script, world.head, engine.settings.depositWindowMs));
   }
@@ -244,7 +254,7 @@ function survey(engine: Engine, world: World): void {
   if (world.snapshot) {
     const held = world.snapshot.some((u) => u.address === engine.batcher.address && !u.hasAssets && !u.datum);
     // With a collateral to keep, the step that keeps it may have said more: left as it is.
-    if (held) warn(engine, 'head-collateral', null);
+    if (held || charged.length) warn(engine, 'head-collateral', null);
     else if (!settings.headCollateral || !engine.warnings.has('head-collateral')) {
       warn(engine, 'head-collateral', NO_COLLATERAL);
     }

@@ -19,6 +19,7 @@ import {
   confirmed,
   EXPIRY_MARGIN_SLOTS,
   feeWallet,
+  headIsFree,
   holdsLease,
   inFlight,
   nowSlot,
@@ -199,8 +200,10 @@ async function followHeadWithdrawal(engine: Engine, world: World, job: Job): Pro
         // A refused one is out in the open until it lapses; only then are the orders free.
         if (lapsed(world, job)) return released(engine, job, present);
         const unanswered = !job.data.accepted && !job.data.refused;
-        if (unanswered && since >= RESEND_MS && !headBusy(engine, world.pendingDeposits ?? [])) {
+        if (unanswered && since >= RESEND_MS && headIsFree(world) && !headBusy(engine, world.pendingDeposits ?? [])) {
           await decommit(engine, job);
+        } else if (unanswered && world.headParams && !headIsFree(world)) {
+          waits('head-fees', 'is held: the head charges fees');
         } else waits('withdrawal-waits-head', 'waits for the head');
         return;
       }
@@ -282,6 +285,8 @@ export async function startHeadWithdrawal(engine: Engine, world: World): Promise
   if (head.status !== 'Open') return no('head-not-open', `the head is ${head.status}`, { status: head.status });
   if (!head.synced) return no('head-not-synced', 'the node is not in sync with the chain');
   if (!snapshot || !world.pendingDeposits || !world.headParams) return no('head-unreadable', 'the head cannot be read');
+  // Against a head that charges the orders wait: no batch, and nothing of the budget spent.
+  if (!headIsFree(world)) return no('head-fees', 'the head charges fees');
   const open = engine.store.openJobs('withdraw-head').find((j) => !j.data.unproven);
   if (open) return no('withdrawal-batch-open', `${open.txId} is not finished`, { txId: open.txId });
   if (headBusy(engine, world.pendingDeposits)) return no('head-busy', 'the head is taking a deposit');
