@@ -71,8 +71,8 @@ export class History implements Recorder, HistoryReader {
   readonly #redact: (value: string) => string;
   readonly #now: () => number;
   #current: { id: number; cycle: CycleTrace; events: number } | null = null;
-  #nextId: number;
-  #last: Last | null;
+  #nextId = 1;
+  #last: Last | null = null;
   #prunedAt = 0;
 
   constructor(store: Store, redact: (value: string) => string = (value) => value, now: () => number = Date.now) {
@@ -80,6 +80,16 @@ export class History implements Recorder, HistoryReader {
     this.#redact = redact;
     this.#now = now;
     store.database.exec(SCHEMA);
+    this.reload();
+    this.#prune();
+  }
+
+  /**
+   * Where the next cycle goes, read from the database: another process may have written to it
+   * since, one this process was standing by for.
+   */
+  reload(): void {
+    const store = this.#store;
     const max = store.database
       .prepare(
         `SELECT MAX(COALESCE((SELECT MAX(id) FROM cycles), 0),
@@ -93,7 +103,6 @@ export class History implements Recorder, HistoryReader {
     this.#last = last
       ? { id: Number(last['id']), signature: last['signature'] as string, idle: last['outcome'] === 'idle' }
       : null;
-    this.#prune();
   }
 
   #clean = (value: string): string => cutHex(this.#redact(value));

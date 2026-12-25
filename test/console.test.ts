@@ -22,6 +22,7 @@ import { parseWalletAddress } from '../src/core/address.ts';
 import type { ChainApi } from '../src/core/chain/api.ts';
 import { depositDatum, hydraDepositDatum } from '../src/core/contract.ts';
 import { encodeDataHex, type PlutusValue } from '../src/core/plutus.ts';
+import { Store } from '../src/core/store.ts';
 import { headParams, HYDRA } from './fake.ts';
 import { ada, batcher, HEAD_ID, operator, params, script } from './support.ts';
 import { World } from './world.ts';
@@ -363,6 +364,30 @@ describe('orders of the present head', () => {
     expect(world.service.blockingHeadChange().batches).toMatchObject([{ txId: job!.txId }]);
     world.store.saveJob({ ...job!, sentAt: world.chain.now - 25 * 60 * 60 * 1000, data: { ...job!.data, unproven: true } });
     expect(world.service.blockingHeadChange().batches).toEqual([]);
+  });
+});
+
+describe('a standby', () => {
+  it('is asked to be made again before its first cycle, and records from where the other left off', async () => {
+    world = new World();
+    await world.ready();
+    const store = new Store(join(world.dir, 'batcher.db'), () => world!.chain.now);
+    closers.push(() => store.close());
+    const standby = world.open(store);
+    let asked = 0;
+    standby.onTakeover(() => asked++ < 0);
+    await standby.pass();
+    expect([asked, standby.isActive()]).toEqual([0, false]);
+
+    // The holder of the lease works on, with cycles of its own, and then goes.
+    await world.waiting([world.join(1)]);
+    await world.run(2);
+    await world.service.stop();
+    world.chain.mine();
+    await standby.pass();
+    expect([asked, standby.isActive()]).toEqual([1, true]);
+    expect(standby.history.lastCycle()!.lastAt).toBe(world.chain.now);
+    expect(world.logged).not.toContain('record-failed');
   });
 });
 

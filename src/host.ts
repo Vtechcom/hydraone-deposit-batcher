@@ -17,7 +17,7 @@ import { text } from './core/record.ts';
 import { createConsoleAuth, knownClients } from './http/console-auth.ts';
 import { JSON_HEADERS, sendError, sendJson, unavailable } from './http/respond.ts';
 import { createApp } from './http/server.ts';
-import type { BatcherCore } from './ports.ts';
+import type { ConsoleCore } from './ports.ts';
 import { checks as networkChecks, type Checks } from './settings/check.ts';
 import { openSettingsDatabase } from './settings/database.ts';
 import { resolve, type Env, type Resolved } from './settings/resolve.ts';
@@ -134,8 +134,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
     );
     try {
       await app.init();
+      const core = app.get<ConsoleCore>(BATCHER_CORE, { strict: false });
+      // A standby was made from what was stored when it started; the holder of the lease may
+      // have saved since.
+      const madeFrom = JSON.stringify(database.rows());
+      core.onTakeover(() => {
+        if (JSON.stringify(database.rows()) === madeFrom) return false;
+        requestRestart({ names: [], undo: () => {} });
+        return true;
+      });
       try {
-        await app.get<BatcherCore>(BATCHER_CORE, { strict: false }).start();
+        await core.start();
       } catch (error) {
         throw new CoreDidNotStart(describe(error), { cause: error });
       }
@@ -168,13 +177,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
   async function again(restart: Restart): Promise<void> {
     if (stopping) return;
-    console.log('Restarting with the new connection settings.');
+    console.log('Restarting with the stored settings.');
     await retire();
     try {
       const resolved = read();
       const lost = restart.names.filter((name) => !resolved.stored.has(name));
       if (lost.length) throw new Error(`a new value of ${lost.join(', ')} would stop the start`);
-      current = await boot(resolved);
+      // Nothing newly saved, as when a standby takes over: there is nothing to go back to, so
+      // what cannot start is left out as at the start of the process.
+      current = restart.names.length ? await boot(resolved) : await first(resolved);
     } catch (error) {
       console.error(`The new settings cannot start the service; going back to those before. ${describe(error)}`);
       restart.undo();

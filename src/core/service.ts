@@ -97,6 +97,7 @@ export function smallestWithdrawal(coinsPerUtxoByte: number): bigint {
 export class Service implements ConsoleCore {
   readonly engine: Engine;
   readonly #history: History | null;
+  #takeover: (() => boolean) | null = null;
   /** When the next cycle is due while the loop rests; null while one runs. */
   #nextCycleAt: number | null = null;
   readonly #gate: GameGate;
@@ -224,6 +225,25 @@ export class Service implements ConsoleCore {
     return { batches, orders };
   }
 
+  onTakeover(rebuild: () => boolean): void {
+    this.#takeover = rebuild;
+  }
+
+  /**
+   * For a process that was standing by: takes the lease before anything is done with it, since
+   * what the holder before it stored comes first. False while there is no cycle to run.
+   */
+  #takeOver(): boolean {
+    if (!this.engine.store.lease(this.engine.holder, LEASE_MS)) return false;
+    this.#history?.reload();
+    if (this.#takeover?.()) {
+      this.halt();
+      return false;
+    }
+    this.#active = true;
+    return true;
+  }
+
   halt(): void {
     this.#running = false;
     this.engine.stopping = true;
@@ -310,6 +330,7 @@ export class Service implements ConsoleCore {
   pass(): Promise<void> {
     this.#pass = this.#pass.then(async () => {
       try {
+        if (!this.#active && !this.engine.stopping && !this.#takeOver()) return;
         const seen = await tick(this.engine);
         if (seen) this.#seen = seen;
         // Not after `stop` released the lease.

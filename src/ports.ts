@@ -360,6 +360,11 @@ export interface ConsoleCore extends BatcherCore {
   betweenCycles<T>(work: () => T): Promise<T>;
   /** No further cycle starts: the service is about to be restarted. */
   halt(): void;
+  /**
+   * Asked when this process takes the lease after standing by, before its first cycle. True when
+   * it is to be made again, since what it was made from has changed.
+   */
+  onTakeover(rebuild: () => boolean): void;
   /** Closes the database, once what is under way has ended. After `stop`. */
   close(): void;
 }
