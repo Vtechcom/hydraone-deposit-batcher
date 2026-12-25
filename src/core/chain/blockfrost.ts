@@ -24,21 +24,27 @@ interface Amount {
 interface Output {
   address: string;
   amount: Amount[];
+  data_hash?: string | null;
   inline_datum?: string | null;
   reference_script_hash?: string | null;
 }
 
 const PARAMS_TTL_MS = 10 * 60 * 1000;
 
-const toUtxo = (o: Output, txHash: string, index: number): Utxo => ({
-  txHash,
-  index,
-  address: o.address,
-  lovelace: BigInt(o.amount.find((a) => a.unit === 'lovelace')?.quantity ?? '0'),
-  hasAssets: o.amount.some((a) => a.unit !== 'lovelace'),
-  ...(o.inline_datum ? { datum: o.inline_datum } : {}),
-  ...(o.reference_script_hash ? { refScriptHash: o.reference_script_hash } : {}),
-});
+const toUtxo = (o: Output, txHash: string, index: number): Utxo => {
+  const tokens = o.amount.filter((a) => a.unit !== 'lovelace');
+  return {
+    txHash,
+    index,
+    address: o.address,
+    lovelace: BigInt(o.amount.find((a) => a.unit === 'lovelace')?.quantity ?? '0'),
+    hasAssets: tokens.length > 0,
+    ...(tokens.length ? { assets: new Map(tokens.map((a) => [a.unit, BigInt(a.quantity)])) } : {}),
+    ...(o.data_hash ? { datumHash: o.data_hash } : {}),
+    ...(o.inline_datum ? { datum: o.inline_datum } : {}),
+    ...(o.reference_script_hash ? { refScriptHash: o.reference_script_hash } : {}),
+  };
+};
 
 export function createBlockfrost(options: BlockfrostOptions): ChainApi {
   const base = options.url.replace(/\/+$/, '');
@@ -125,6 +131,7 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
         coinsPerUtxoByte: number('coins_per_utxo_size'),
         collateralPercent: number('collateral_percent'),
         maxCollateralInputs: number('max_collateral_inputs'),
+        maxValueSize: number('max_val_size'),
         refScriptFeePerByte: number('min_fee_ref_script_cost_per_byte'),
         protocolMajor: number('protocol_major_ver'),
         costModelV3: raw,
@@ -139,14 +146,15 @@ export function createBlockfrost(options: BlockfrostOptions): ChainApi {
     },
 
     async utxos(address) {
-      const all: Utxo[] = [];
+      // By reference: the list may move between two pages, and no UTxO is to be counted twice.
+      const all = new Map<string, Utxo>();
       for (let page = 1; ; page++) {
         const list =
           (await get<(Output & { tx_hash: string; output_index: number })[]>(
             `/addresses/${address}/utxos?count=100&page=${page}`,
           )) ?? [];
-        all.push(...list.map((o) => toUtxo(o, o.tx_hash, o.output_index)));
-        if (list.length < 100) return all;
+        for (const o of list) all.set(`${o.tx_hash}#${o.output_index}`, toUtxo(o, o.tx_hash, o.output_index));
+        if (list.length < 100) return [...all.values()];
       }
     },
 

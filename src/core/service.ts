@@ -35,7 +35,18 @@ import { Trace } from './record.ts';
 import { HeadUnavailable, type HeadApi, type HeadEvent } from './head/api.ts';
 import { feeless, headCharges } from './head/fees.ts';
 import type { Signer } from './keys.ts';
-import { C, isSpendableFunds, minAda, msToSlot, parseRef, refOf, slotToMs, txIdOf, type Utxo } from './ledger.ts';
+import {
+  C,
+  isDepositFunds,
+  isSpendableFunds,
+  minAda,
+  msToSlot,
+  parseRef,
+  refOf,
+  slotToMs,
+  txIdOf,
+  type Utxo,
+} from './ledger.ts';
 import { BATCH_SIZE, MIN_DEPOSIT, MIN_WITHDRAWAL, REFUND_AFTER_MS, WINDOW_MS } from './select.ts';
 import { publicTransfer, type Store, type TransferRow } from './store.ts';
 import { NotEnoughFunds, TxTooLarge } from './tx/build.ts';
@@ -464,7 +475,8 @@ export class Service implements ConsoleCore {
     return this.#reach(async () => {
       const fee = this.#settings.depositFee;
       const total = amount + fee;
-      const funds = (await this.engine.chain.utxos(request.address)).filter(isSpendableFunds);
+      const held = await this.engine.chain.utxos(request.address);
+      const funds = held.filter(isDepositFunds);
       const params = await this.engine.chain.params();
       const tip = await this.engine.chain.tip();
       const validTo = Math.max(tip.slot, msToSlot(this.#now())) + DEPOSIT_SIGN_SLOTS;
@@ -487,7 +499,10 @@ export class Service implements ConsoleCore {
             funds,
             validTo,
           }),
-        `Your wallet needs ${ada(total)}, the network fee, and 2 ADA more that stay with you.`,
+        (error) => {
+          const aside = held.filter((u) => !isDepositFunds(u)).reduce((s, u) => s + u.lovelace, 0n);
+          return aside ? `${error.message} Another ${ada(aside)} sits with a datum or a script and is not used.` : error.message;
+        },
       );
       this.#remember(tx, 'deposit', amount, fee, request.address, wallet.paymentKeyHash, game, validTo);
       return { txCbor: tx.cbor, txId: tx.txId, amount, fee, total, expiresAt: slotToMs(validTo) };
@@ -609,11 +624,13 @@ export class Service implements ConsoleCore {
     });
   }
 
-  #funded<T>(build: () => T, message: string): T {
+  #funded<T>(build: () => T, message: string | ((error: NotEnoughFunds) => string)): T {
     try {
       return build();
     } catch (error) {
-      if (error instanceof NotEnoughFunds) throw new BatcherError('INSUFFICIENT_FUNDS', message);
+      if (error instanceof NotEnoughFunds) {
+        throw new BatcherError('INSUFFICIENT_FUNDS', typeof message === 'string' ? message : message(error));
+      }
       if (error instanceof TxTooLarge) {
         throw new BatcherError('INSUFFICIENT_FUNDS', 'Your balance is split in too many parts. Withdraw a smaller amount first.');
       }
