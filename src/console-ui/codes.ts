@@ -254,6 +254,10 @@ const CODES: Record<string, Sentence[]> = {
     'The stored {name} is left out: its origin is neither that of the environment nor in CONSOLE_ALLOWED_ORIGINS',
     'Bỏ qua {name} đã lưu: origin của nó không phải của biến môi trường và không có trong CONSOLE_ALLOWED_ORIGINS',
   ),
+  'deposits-held': one(
+    'The saved address of the head is left out: deposits are paused until it is saved or removed on this page',
+    'Địa chỉ head đã lưu đang bị bỏ qua: tạm dừng nhận lệnh nạp cho tới khi lưu lại hoặc gỡ địa chỉ đó trên trang này',
+  ),
   'fee-doubted': one(
     'A batch read from the chain ({txId:tx}) claims a fee of {fee:ada} for one order, more than this service ever asks. No debt is kept for it: look at it',
     'Một lô đọc từ chain ({txId:tx}) ghi phí {fee:ada} cho một lệnh, lớn hơn mọi mức phí dịch vụ từng thu. Không ghi nợ khoản này: cần người xem lại',

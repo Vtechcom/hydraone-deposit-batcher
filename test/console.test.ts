@@ -15,7 +15,7 @@ import { createConsoleAuth, knownClients } from '../src/http/console-auth.ts';
 import { createApiServer } from '../src/http/server.ts';
 import type { Checks } from '../src/settings/check.ts';
 import { openSettingsDatabase, type StoredRow } from '../src/settings/database.ts';
-import { resolve } from '../src/settings/resolve.ts';
+import { headLeftOut, resolve } from '../src/settings/resolve.ts';
 import { createCipher } from '../src/settings/secrets.ts';
 import { Settings, type Restart } from '../src/settings/service.ts';
 import { parseWalletAddress } from '../src/core/address.ts';
@@ -99,6 +99,11 @@ describe('stored settings at start', () => {
     ]);
 
     // An address whose secret is gone must not get that of the environment.
+    // A head the operator chose and the start cannot use holds the deposits, unless they chose the environment.
+    const rows = [sealed('HYDRA_NODE_URL', 'wss://node.example.com/chosen', other)];
+    expect(headLeftOut(resolve(ENV, rows, cipher), rows)).toBe(true);
+    expect(headLeftOut(resolve({ ...ENV, SETTINGS_FROM_ENV: 'true' }, rows, cipher), rows)).toBe(false);
+
     const lost = named([sealed('L1_API_URL', 'https://l1.example.com/other'), sealed('L1_API_KEY', 'k', other)]);
     expect(lost.config.l1.url).toBe(ENV.L1_API_URL);
     expect(lost.warnings).toEqual(['setting-unreadable L1_API_KEY', 'setting-without-secret L1_API_URL']);

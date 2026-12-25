@@ -98,6 +98,7 @@ export class Service implements ConsoleCore {
   readonly engine: Engine;
   readonly #history: History | null;
   #takeover: (() => boolean) | null = null;
+  #held = false;
   /** When the next cycle is due while the loop rests; null while one runs. */
   #nextCycleAt: number | null = null;
   readonly #gate: GameGate;
@@ -223,6 +224,10 @@ export class Service implements ConsoleCore {
         createdAt,
       }));
     return { batches, orders };
+  }
+
+  holdDeposits(held: boolean): void {
+    this.#held = held;
   }
 
   onTakeover(rebuild: () => boolean): void {
@@ -386,6 +391,7 @@ export class Service implements ConsoleCore {
     const seen = this.#seen;
     return (
       !this.#active ||
+      this.#held ||
       head.status !== 'Open' ||
       !head.synced ||
       depositTiming(this.engine.script, head, this.#settings.depositWindowMs) !== null ||

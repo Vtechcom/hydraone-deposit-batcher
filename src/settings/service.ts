@@ -283,6 +283,8 @@ export class Settings {
       if (!plan.connectionChanged) {
         Object.assign(config, candidate);
         this.#stored = plan.next;
+        // The operator has said again which head it is to be.
+        if (writes.has('HYDRA_NODE_URL')) core.holdDeposits(false);
         return;
       }
       this.#restarting = true;

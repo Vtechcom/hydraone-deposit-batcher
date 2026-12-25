@@ -20,7 +20,7 @@ import { createApp } from './http/server.ts';
 import type { ConsoleCore } from './ports.ts';
 import { checks as networkChecks, type Checks } from './settings/check.ts';
 import { openSettingsDatabase } from './settings/database.ts';
-import { resolve, type Env, type Resolved } from './settings/resolve.ts';
+import { headLeftOut, resolve, type Env, type Resolved } from './settings/resolve.ts';
 import { createCipher, type Cipher } from './settings/secrets.ts';
 import type { Restart } from './settings/service.ts';
 import { BATCHER_CORE } from './tokens.ts';
@@ -107,7 +107,14 @@ export async function startHost(options: HostOptions): Promise<Host> {
     });
   };
 
-  async function boot({ config, stored, warnings }: Resolved): Promise<Generation> {
+  async function boot(resolved: Resolved): Promise<Generation> {
+    const { config, stored, warnings } = resolved;
+    const held = headLeftOut(resolved, database.rows());
+    if (held) {
+      const message =
+        'The saved address of the head is left out: deposits are paused until it is saved or removed on the console.';
+      warnings.push(text('deposits-held', message, { name: 'HYDRA_NODE_URL' }));
+    }
     redactor.learn(config);
     say(warnings);
     for (const notice of startNotices(config)) console.warn(notice);
@@ -138,6 +145,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       // A standby was made from what was stored when it started; the holder of the lease may
       // have saved since.
       const madeFrom = JSON.stringify(database.rows());
+      core.holdDeposits(held);
       core.onTakeover(() => {
         if (JSON.stringify(database.rows()) === madeFrom) return false;
         requestRestart({ names: [], undo: () => {} });

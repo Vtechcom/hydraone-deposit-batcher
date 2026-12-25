@@ -49,6 +49,14 @@ export function addressesWithoutSecret(env: Env, values: Values): { address: str
   });
 }
 
+/**
+ * Whether a saved address of the head is there and not in use: the service then talks to another
+ * head than the operator chose, and takes no new deposit until that address is saved or removed.
+ * Not so with SETTINGS_FROM_ENV, which is the operator's own choice.
+ */
+export const headLeftOut = ({ config, stored }: Resolved, rows: readonly StoredRow[]): boolean =>
+  !config.ignoreStored && !stored.has('HYDRA_NODE_URL') && rows.some((row) => row.name === 'HYDRA_NODE_URL');
+
 export function openRows(rows: readonly StoredRow[], cipher: Cipher | null): { values: Map<string, string>; warnings: Text[] } {
   const values = new Map<string, string>();
   const warnings: Text[] = [];

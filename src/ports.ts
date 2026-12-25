@@ -358,6 +358,8 @@ export interface ConsoleCore extends BatcherCore {
   blockingHeadChange(): { batches: BatchRow[]; orders: OpenOrder[] };
   /** Runs `work` between two cycles, never during one, and has the next one start soon. */
   betweenCycles<T>(work: () => T): Promise<T>;
+  /** While held, no new deposit is taken. */
+  holdDeposits(held: boolean): void;
   /** No further cycle starts: the service is about to be restarted. */
   halt(): void;
   /**
