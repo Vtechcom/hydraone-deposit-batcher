@@ -232,6 +232,10 @@ const STRINGS = {
   'st.cancel': ['Cancel', 'Huỷ'],
   'st.secretNew': ['New value (hidden)', 'Giá trị mới (không hiện)'],
   'st.saved': ['Saved. It takes effect from the next cycle.', 'Đã lưu. Có tác dụng từ cycle kế tiếp.'],
+  'st.savedRestart': [
+    'Saved. The batcher restarts to apply it; a warning on the overview says if it could not.',
+    'Đã lưu. Batcher khởi động lại để áp dụng; nếu không được, trang tổng quan sẽ có cảnh báo.',
+  ],
   'st.err.number': ['Type a number.', 'Hãy nhập một số.'],
   'st.err.ambiguous': [
     'Write it without a thousands separator: 1500, or 1.5',

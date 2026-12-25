@@ -21,7 +21,8 @@ interface GroupState {
   /** The answer of "Try the connection", and the changes it was given for. */
   tested?: { key: string; checks: Checks };
   testing?: boolean;
-  saved?: boolean;
+  /** How the last save takes effect. */
+  saved?: 'live' | 'restart';
   problem?: { text: string; batches?: BatchRow[]; checks?: Checks };
 }
 
@@ -113,7 +114,7 @@ function edit(group: SettingGroup, name: string, draft: Draft | 'reset' | null):
   else drafts.set(name, draft);
   serverErrors.delete(name);
   const state = stateOf(group.id);
-  state.saved = false;
+  state.saved = undefined;
   state.problem = undefined;
   app.render();
 }
@@ -219,7 +220,7 @@ async function tryConnection(group: SettingGroup): Promise<void> {
   const { changes } = changesOf(group);
   state.testing = true;
   state.problem = undefined;
-  state.saved = false;
+  state.saved = undefined;
   app.render();
   try {
     const checks = await api<Checks>('POST', 'settings/test', { changes }, 40_000);
@@ -261,7 +262,7 @@ async function save(group: SettingGroup, changes: Changes): Promise<void> {
     for (const name of Object.keys(changes)) drafts.delete(name);
     state.tested = undefined;
     state.problem = undefined;
-    state.saved = true;
+    state.saved = applied;
     if (applied === 'restart') app.awaitRestart(startedAt);
     else app.refresh();
   } catch (error) {
@@ -377,7 +378,9 @@ function editableGroup(group: SettingGroup): HTMLElement {
       'div',
       { key: 'outcome', role: 'status' },
       tested ? checkList(tested) : null,
-      state.saved ? h('p', { key: 'saved', class: 'saved' }, t('st.saved')) : null,
+      state.saved
+        ? h('p', { key: 'saved', class: 'saved' }, t(state.saved === 'restart' ? 'st.savedRestart' : 'st.saved'))
+        : null,
       state.problem ? h('p', { key: 'problem', class: 'error' }, state.problem.text) : null,
       state.problem?.checks ? checkList(state.problem.checks) : null,
       state.problem?.batches?.length ? h('div', { key: 'batches' }, batchTable(t('ov.openBatches'), state.problem.batches)) : null,

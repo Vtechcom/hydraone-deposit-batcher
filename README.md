@@ -99,6 +99,8 @@ Never changeable on the page: the batcher's key (only its address is shown), `OP
 
 **History.** Idle cycles with the same reasons are one row. Cycles are kept for 14 days and at most 20,000 with work.
 
+The page is in Vietnamese and English, light and dark, and loads nothing from anywhere else. How to work on it without a head or a chain is under [Development](#development).
+
 ## Collecting fees
 
 Fees add up in an output at the script, marked with the batcher's and the operator's key hashes. Only the operator key can spend it, so this is run on the operator's own machine, never on the server. It needs Node 24, this repository, and at least 2 ADA at the address of the operator key, which pays the network fee and serves as collateral.
@@ -213,6 +215,14 @@ pnpm test          # transactions against the compiled validator, the loop on a 
 pnpm test:docker   # builds the image and runs it under compose, node and chain unreachable
 pnpm lint && pnpm typecheck && pnpm build
 ```
+
+**The console's page** is in `src/console-ui`: TypeScript and CSS with no framework, built by `pnpm build` into `dist/console`. Its messages are translated by their code in `src/console-ui/codes.ts`; a code without a translation shows the service's English. To work on the page against a mock of the console's API, with data that moves:
+
+```bash
+pnpm build && node test/console-mock.ts   # http://127.0.0.1:8787/admin/, password mock-password-123456
+```
+
+The mock is for development only and is not in the image.
 
 The tests take the validator from `contracts/`; `TEST_CONTRACT_DIR=<dir with plutus.json and preprod.json>` runs them against another build. The contract has its own tests and build in [`contracts/`](contracts/).
 

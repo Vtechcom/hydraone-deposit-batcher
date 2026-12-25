@@ -74,7 +74,8 @@ describe.runIf(process.env['DOCKER_TEST'])('the image under compose', () => {
     const info = await fetch(`http://127.0.0.1:${port}/v1/info`);
     expect(info.status).toBe(503);
     expect(await info.json()).toMatchObject({ error: { code: 'UNAVAILABLE' } });
-    // The console is there, and closed to whoever has no session.
+    // The console and its page are there, and closed to whoever has no session.
+    expect((await fetch(`http://127.0.0.1:${port}/admin/`)).status).toBe(200);
     const console = await fetch(`http://127.0.0.1:${port}/admin/api/session`);
     expect(console.status).toBe(401);
     expect((await compose(['exec', '-T', 'batcher', 'sh', '-c', 'id -un && ls /data'])).stdout).toMatch(
