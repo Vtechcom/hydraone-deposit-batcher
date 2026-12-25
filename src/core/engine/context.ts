@@ -30,6 +30,8 @@ export interface EngineSettings {
   withdrawalRefillMs: number;
   /** A deposit the head has not taken this long after its activation is stalled. */
   depositStallMs: number;
+  /** From the upper bound of a batch to the deadline of its deposit; `min_lock` if more. */
+  depositWindowMs: number;
   /** Blocks on top of a transaction before its job is closed: a rollback can still undo it. */
   confirmationBlocks: number;
   /** Overrides where the reference script is looked for. */
@@ -93,18 +95,17 @@ export interface World {
 }
 
 /**
- * How long after the upper bound of a batch the head has to take it. Long, so that small
- * deposits of strangers or a node that is down for a while do not push the batch past it.
+ * How long after the upper bound of a batch the head has to take it. Long by default, so
+ * that small deposits of strangers or a node that is down for a while do not push the
+ * batch past it.
  */
-export const DEPOSIT_WINDOW_MS = 60 * 60 * 1000;
-
-export const depositWindow = (script: BatcherScript): number => Math.max(script.minLockMs, DEPOSIT_WINDOW_MS);
+export const depositWindow = (script: BatcherScript, windowMs: number): number => Math.max(script.minLockMs, windowMs);
 
 /**
  * Why the node's settings cannot be served, or null. The head must be able to take a
  * deposit within `min_lock`, and the deadline asked for must be one the contract accepts.
  */
-export function depositTiming(script: BatcherScript, head: HeadState): string | null {
+export function depositTiming(script: BatcherScript, head: HeadState, windowMs: number): string | null {
   const { depositPeriodMs: period, depositActivationMs: activation } = head;
   if (period === null || activation === null) return 'the node has not said what its deposit period is';
   const seconds = (ms: number) => `${ms / 1000} s`;
@@ -112,7 +113,7 @@ export function depositTiming(script: BatcherScript, head: HeadState): string | 
     return `the node's deposit activation (${seconds(activation)}) and period (${seconds(period)}) must add up to less than min_lock (${seconds(script.minLockMs)})`;
   }
   // The bounds of a batch are about two minutes apart.
-  if (depositWindow(script) > script.maxLockMs - 180_000) {
+  if (depositWindow(script, windowMs) > script.maxLockMs - 180_000) {
     return `max_lock (${seconds(script.maxLockMs)}) is too short for the deadline this service sets`;
   }
   return null;

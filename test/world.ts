@@ -22,6 +22,7 @@ export const settings: ServiceSettings = {
   withdrawalBurst: 6,
   withdrawalRefillMs: 300_000,
   depositStallMs: 600_000,
+  depositWindowMs: 3_600_000,
   confirmationBlocks: 3,
 };
 

@@ -189,12 +189,18 @@ async function recover(engine: Engine, world: World, job: Job, deposit: Utxo, co
   await send(engine, stored);
 }
 
+/** The upper bound of a batch in POSIX ms: kept with it, or worked back from the deadline. */
+const upperBound = (engine: Engine, job: Job): number =>
+  job.validTo !== null
+    ? slotToMs(job.validTo)
+    : job.data.deadline! - depositWindow(engine.script, engine.settings.depositWindowMs);
+
 /**
  * Whether a batch that is not on the chain can no longer get there: well past its upper
  * bound, and an order of it is still unspent or was spent by something else.
  */
 async function cannotLand(engine: Engine, world: World, job: Job): Promise<boolean> {
-  const bound = job.validTo ?? msToSlot(job.data.deadline! - depositWindow(engine.script));
+  const bound = job.validTo ?? msToSlot(upperBound(engine, job));
   if (world.tipSlot <= bound + BATCH_GIVE_UP_SLOTS) return false;
   const orders = job.data.orders ?? [];
   const unspent = new Set(world.script.map(refOf));
@@ -248,7 +254,7 @@ async function followDeposit(engine: Engine, world: World, job: Job): Promise<vo
     // Activation counts from the upper bound of the batch. A head that is not open or not
     // in sync takes nothing, which says nothing about this batch.
     const { status, synced, depositActivationMs } = world.head;
-    const activation = job.data.deadline! - depositWindow(engine.script) + (depositActivationMs ?? 0);
+    const activation = upperBound(engine, job) + (depositActivationMs ?? 0);
     const stalled =
       job.data.stalled === true ||
       (status === 'Open' && synced && chainTime > activation + engine.settings.depositStallMs);
@@ -378,7 +384,7 @@ const jobOrder = (o: OrderUtxo<DepositOrder>, name: string): JobOrder => ({
 export async function startDepositBatch(engine: Engine, world: World, referenceScript: Utxo): Promise<void> {
   const { head, params } = world;
   if (head.status !== 'Open' || !head.synced || !head.headId || !laneFree(engine)) return;
-  const timing = depositTiming(engine.script, head);
+  const timing = depositTiming(engine.script, head, engine.settings.depositWindowMs);
   warn(engine, 'deposit-timing', timing);
   if (timing || !world.snapshot || headMinAdaTooLow(world) || nodeWalletLow(engine)) return;
   const spendable = spendableLovelace(world) - reservedLovelace(engine, params);
@@ -423,7 +429,7 @@ export async function startDepositBatch(engine: Engine, world: World, referenceS
 
   const validFrom = world.tipSlot - BATCH_LOWER_MARGIN_SLOTS;
   const validTo = nowSlot(engine, world) + BATCH_VALID_SLOTS;
-  const deadline = slotToMs(validTo) + depositWindow(engine.script);
+  const deadline = slotToMs(validTo) + depositWindow(engine.script, engine.settings.depositWindowMs);
   const wallet = feeWallet(engine, world);
   const taken = new Set(world.snapshot.map(refOf));
   /** Names no output of the head has. */

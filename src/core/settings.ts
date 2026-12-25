@@ -29,6 +29,8 @@ export interface CoreConfig {
   withdrawalRefillMs: number;
   /** A deposit the head has not taken this long after its activation is stalled. */
   depositStallMs: number;
+  /** From the upper bound of a batch to the deadline of its deposit. */
+  depositWindowMs: number;
   /** Blocks on top of a transaction before its job is closed. */
   confirmationBlocks: number;
   scriptReference?: string;

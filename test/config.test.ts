@@ -156,6 +156,7 @@ describe('configuration', () => {
       withdrawalBurst: 3,
       withdrawalRefillMs: 60_000,
       nodeWalletPauseBelow: 10_000_000n,
+      depositWindowMs: 3_600_000,
       nodeWalletWarnBelow: 30_000_000n,
       l1RequestsPerSecond: 4,
       blueprintPath: 'contracts/plutus.json',

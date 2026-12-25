@@ -31,6 +31,8 @@ export interface Config {
   withdrawalBatchRefillSeconds: number;
   /** A deposit batch the head has not taken this long after its activation is stalled. */
   depositStallSeconds: number;
+  /** From the upper bound of a batch to the deadline of its deposit. */
+  depositWindowSeconds: number;
   /** Blocks on top of a transaction before it is taken for settled. */
   confirmationBlocks: number;
   /** `txHash#index` of the reference script; null lets the core find or publish its own. */
@@ -293,6 +295,7 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     withdrawalBatchesBurst: integer('WITHDRAWAL_BATCHES_BURST', 6, 1, 1000),
     withdrawalBatchRefillSeconds: integer('WITHDRAWAL_BATCH_REFILL_SECONDS', 300, 1, 86_400),
     depositStallSeconds: integer('DEPOSIT_STALL_SECONDS', 600, 60, 86_400),
+    depositWindowSeconds: integer('DEPOSIT_WINDOW_SECONDS', 3600, 60, 7000),
     confirmationBlocks: integer('CONFIRMATION_BLOCKS', 3, 0, 1000),
     scriptReference: reference || null,
     ...read.contract(),
@@ -337,6 +340,7 @@ export function coreConfig(config: Config): CoreConfig {
     withdrawalBurst: config.withdrawalBatchesBurst,
     withdrawalRefillMs: config.withdrawalBatchRefillSeconds * 1000,
     depositStallMs: config.depositStallSeconds * 1000,
+    depositWindowMs: config.depositWindowSeconds * 1000,
     confirmationBlocks: config.confirmationBlocks,
     ...(config.scriptReference !== null && { scriptReference: config.scriptReference }),
     dataDir: config.dataDir,

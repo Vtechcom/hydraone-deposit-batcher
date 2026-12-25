@@ -247,7 +247,7 @@ export class Service implements BatcherCore {
       !this.#active ||
       head.status !== 'Open' ||
       !head.synced ||
-      depositTiming(this.engine.script, head) !== null ||
+      depositTiming(this.engine.script, head, this.#settings.depositWindowMs) !== null ||
       this.engine.warnings.has('head-min-ada') ||
       nodeWalletLow(this.engine) ||
       stalledBatches(this.engine).length >= MAX_STALLED ||

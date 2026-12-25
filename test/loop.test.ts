@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { slotToMs } from '../src/core/ledger.ts';
 import { ada, script } from './support.ts';
 import { World } from './world.ts';
 
@@ -256,6 +257,19 @@ describe('a deposit the head did not take', () => {
     afterDeadline(job);
     await world.run(5);
     expect(fresh(who[0]!) - before).toBe(ada(6.5));
+  });
+});
+
+describe('the deadline of a deposit', () => {
+  it('follows the setting, and is never nearer than min_lock', async () => {
+    world = new World();
+    world.settings.depositWindowMs = 60_000;
+    world.restart();
+    await world.ready();
+    await world.waiting([world.join(1)]);
+    await world.run(1);
+    const job = world.jobs('deposit')[0]!;
+    expect(job.data.deadline! - slotToMs(job.validTo!)).toBe(600_000);
   });
 });
 

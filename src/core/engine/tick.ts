@@ -183,7 +183,9 @@ function survey(engine: Engine, world: World): void {
       ? "the head's utxoCostPerByte is below L1's: deposits are paused, as their outputs could not leave the head"
       : null,
   );
-  if (world.head.status === 'Open') warn(engine, 'deposit-timing', depositTiming(engine.script, world.head));
+  if (world.head.status === 'Open') {
+    warn(engine, 'deposit-timing', depositTiming(engine.script, world.head, engine.settings.depositWindowMs));
+  }
   const { head, settings } = { head: world.head, settings: engine.settings };
   const node = engine.read.nodeWallet?.lovelace;
   warn(
