@@ -189,6 +189,8 @@ Swagger at `/docs` (and `/docs-json`) describes the routes and their bodies when
 
 Lovelace is a string of digits in JSON, a time is ISO 8601. A deposit is at least 3 ADA, a withdrawal at least 1.6 ADA. Errors are `{ "error": { "code", "message" } }` with a message that can be shown to a player.
 
+A deposit is made from the ADA at the player's address, the ADA held beside tokens included: UTxOs of ADA alone first, those with tokens only when these do not suffice. Every token comes back to the address in the change, and 2 ADA or more stays in an output of ADA alone, which a refund needs as collateral. UTxOs with a datum or a reference script are never spent.
+
 | Endpoint | |
 | --- | --- |
 | `GET /v1/info` | Head, script address, keys, limits, fee, estimated waits, paused |

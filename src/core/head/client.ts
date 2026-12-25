@@ -107,6 +107,8 @@ export function parseParams(p: Record<string, unknown>): ProtocolParams {
     coinsPerUtxoByte: number(p['utxoCostPerByte'], 'utxoCostPerByte'),
     collateralPercent: number(p['collateralPercentage'], 'collateralPercentage'),
     maxCollateralInputs: number(p['maxCollateralInputs'], 'maxCollateralInputs'),
+    // Nothing built in a head splits tokens over outputs: preprod's value will do where it is missing.
+    maxValueSize: number(p['maxValueSize'] ?? 5000, 'maxValueSize'),
     refScriptFeePerByte: number(p['minFeeRefScriptCostPerByte'] ?? 0, 'minFeeRefScriptCostPerByte'),
     protocolMajor: number(object(p['protocolVersion'])['major'], 'protocolVersion.major'),
     costModelV3: model as number[],
