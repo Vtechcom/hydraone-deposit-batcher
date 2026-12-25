@@ -46,6 +46,8 @@ export interface Config {
   /** Lower case name of the header a proxy in front puts the client address in. */
   trustedProxyHeader: string | null;
   rateLimit: { ipPerMinute: number; addressPerMinute: number };
+  /** Swagger at /docs. */
+  docs: boolean;
 }
 
 export class ConfigError extends Error {
@@ -277,8 +279,12 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     problems.push('TRUSTED_PROXY_HEADER must be a header name');
   }
 
+  // Off in production unless asked for.
+  const docs = matching('SWAGGER_ENABLED', optional('SWAGGER_ENABLED') ?? '', /^(true|false)$/, 'true or false');
+
   return read.check({
     port: integer('PORT', 3000, 1, 65535),
+    docs: docs ? docs === 'true' : optional('NODE_ENV') !== 'production',
     dataDir: optional('DATA_DIR') ?? './data',
     network,
     hydra,

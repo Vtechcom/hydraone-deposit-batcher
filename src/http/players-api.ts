@@ -1,187 +1,278 @@
 // The API players' browsers call (spec §7.1). It needs no token: what a player may do is decided
 // by their signature and by the contract.
+//
+// The order in which a request is refused: unknown path or method (edge.ts), the limit of the
+// client, the lease, the body, and only then what it says.
 
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { BatcherError, type BatcherCore } from '../ports.ts';
-import { objectWith, parseJson, readBody, requireJsonType, SLUG, stringMatching, TX_ID, type JsonObject } from './input.ts';
-import { clientAddress, type RateLimiter } from './limits.ts';
-import { badRequest, HttpError, notFound, sendError, sendJson, unavailable } from './respond.ts';
+import {
+  Body,
+  Controller,
+  createParamDecorator,
+  Get,
+  Headers,
+  HttpCode,
+  Inject,
+  Injectable,
+  Module,
+  Param,
+  Post,
+  SetMetadata,
+  UseGuards,
+  type CanActivate,
+  type ExecutionContext,
+  type PipeTransform,
+} from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { ApiBody, ApiQuery, ApiTags } from '@nestjs/swagger';
+import type { Request } from 'express';
+import { z } from 'zod';
+import type { Config } from '../config.ts';
+import type { BatcherCore } from '../ports.ts';
+import { BATCHER_CORE, CLOCK, CONFIG } from '../tokens.ts';
+import { bodySchema } from './docs.ts';
+import { ActiveGuard } from './guards.ts';
+import { parseJson, readBody, requireJsonType, SLUG, TX_ID } from './input.ts';
+import { clientAddress, createRateLimiter, type RateLimiter } from './limits.ts';
+import { badRequest, notFound } from './respond.ts';
 import { builtJson, depositJson, infoJson, transferJson } from './serialize.ts';
+import { text, ZodPipe } from './validate.ts';
 
 const SMALL_BODY = 4 * 1024;
 /** A signed transaction as hex in JSON: several times the ledger's usual 16 kB limit. */
 const TRANSACTION_BODY = 128 * 1024;
 
-export interface PublicApi {
-  core: BatcherCore;
-  trustedProxyHeader: string | null;
-  byClient: RateLimiter;
-  depositsByWallet: RateLimiter;
-  withdrawalsByWallet: RateLimiter;
-  logError: (error: unknown) => void;
-}
+/** The paths of this API and their one method, for what is answered before any controller. */
+export const PLAYER_ROUTES: readonly (readonly [method: 'GET' | 'POST', path: RegExp])[] = [
+  ['GET', /^\/v1\/info$/],
+  ['POST', /^\/v1\/deposits$/],
+  ['POST', /^\/v1\/withdrawals$/],
+  ['POST', /^\/v1\/refunds$/],
+  ['POST', /^\/v1\/transactions\/[^/]*\/submit$/],
+  ['GET', /^\/v1\/transfers\/[^/]*$/],
+  ['GET', /^\/v1\/transfers$/],
+];
 
-interface Call {
-  request: IncomingMessage;
-  /** Who sent it, as the rate limits count clients. */
-  client: string;
-  query: URLSearchParams;
-  param: string;
-}
+// ---- what a request may say: these fields and no others -----------------------------------
 
-interface Route {
-  method: 'GET' | 'POST';
-  path: RegExp;
-  handle: (api: PublicApi, call: Call) => Promise<unknown>;
-}
+const request = <S extends z.ZodRawShape>(shape: S) =>
+  z.strictObject(shape, {
+    error: (issue) =>
+      issue.code === 'unrecognized_keys'
+        ? `The body has a field that is not expected; expected: ${Object.keys(shape).join(', ')}.`
+        : 'The body must be a JSON object.',
+  });
 
-function walletAddress(value: unknown): string {
-  // The core checks the address itself; this only keeps rubbish out of it.
-  if (typeof value !== 'string' || !/^addr_test1[0-9a-z]{20,200}$/.test(value)) {
-    throw new BatcherError('INVALID_ADDRESS', 'Expected a Cardano preprod payment address.');
+// The core checks the address itself; this only keeps rubbish out of it.
+const address = text(/^addr_test1[0-9a-z]{20,200}$/, 'Expected a Cardano preprod payment address.');
+const AMOUNT = 'Amounts are lovelace, as a string of digits.';
+const lovelace = text(/^(0|[1-9]\d{0,18})$/, AMOUNT).transform(BigInt);
+const game = text(SLUG, '"game" must be the slug of a game.').optional();
+
+const depositRequest = request({ address, amount: lovelace, game });
+const withdrawalRequest = request({
+  address,
+  amount: z.union([z.literal('all'), lovelace], { error: AMOUNT }),
+  game,
+});
+const refundRequest = request({ ref: text(/^[0-9a-f]{64}#(0|[1-9]\d{0,4})$/, '"ref" must be txHash#index.') });
+const submitRequest = request({ txCbor: text(/^(?:[0-9a-fA-F]{2})+$/, '"txCbor" must be hex.') });
+
+const TX_ID_MESSAGE = 'A transaction id is 64 lower case hex characters.';
+
+class TxIdPipe implements PipeTransform<unknown, string> {
+  transform(value: unknown): string {
+    if (typeof value !== 'string' || !TX_ID.test(value)) throw badRequest(TX_ID_MESSAGE);
+    return value;
   }
-  return value;
 }
+
+/** `?address=` and nothing else, read from the request line as it was sent. */
+const RawQuery = createParamDecorator((_data: unknown, context: ExecutionContext) => {
+  const url = context.switchToHttp().getRequest<Request>().originalUrl;
+  const at = url.indexOf('?');
+  return new URLSearchParams(at < 0 ? '' : url.slice(at + 1));
+});
+
+class AddressQueryPipe implements PipeTransform<URLSearchParams, string> {
+  transform(query: URLSearchParams): string {
+    const [first, ...rest] = [...query];
+    if (first?.[0] !== 'address' || rest.length > 0) throw badRequest('Expected ?address=.');
+    return new ZodPipe(z.object({ address })).transform({ address: first[1] }).address;
+  }
+}
+
+// ---- rate limits and the body, in guards ---------------------------------------------------
+
+interface Limits {
+  byClient: RateLimiter;
+  /** Apart, so that asking for deposits in someone's name does not stop their withdrawals. */
+  deposits: RateLimiter;
+  withdrawals: RateLimiter;
+}
+const LIMITS = Symbol('Limits');
+
+type PlayerRequest = Request & { clientKey?: string };
+const requestOf = (context: ExecutionContext) => context.switchToHttp().getRequest<PlayerRequest>();
+
+@Injectable()
+class ClientLimitGuard implements CanActivate {
+  private readonly limits: Limits;
+  private readonly config: Pick<Config, 'trustedProxyHeader'>;
+
+  constructor(@Inject(LIMITS) limits: Limits, @Inject(CONFIG) config: Pick<Config, 'trustedProxyHeader'>) {
+    this.limits = limits;
+    this.config = config;
+  }
+
+  canActivate(context: ExecutionContext): boolean {
+    const incoming = requestOf(context);
+    incoming.clientKey = clientAddress(incoming, this.config.trustedProxyHeader);
+    this.limits.byClient.take(incoming.clientKey);
+    return true;
+  }
+}
+
+/** A guard, so that a wrong transaction id is said before anything about the body. */
+class TxIdGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    new TxIdPipe().transform(requestOf(context).params['txId']);
+    return true;
+  }
+}
+
+class JsonBodyGuard implements CanActivate {
+  private readonly limit: number;
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const incoming = requestOf(context);
+    requireJsonType(incoming);
+    incoming.body = parseJson(await readBody(incoming, this.limit));
+    return true;
+  }
+}
+
+interface WalletRule {
+  bucket: 'deposits' | 'withdrawals';
+  schema: z.ZodType<{ address: string }>;
+}
+const WALLET_RULE = Symbol('WalletRule');
+const WalletLimited = (rule: WalletRule) => SetMetadata(WALLET_RULE, rule);
 
 /**
  * A wallet's address is public, so its limit counts per client: somebody else asking in its name
- * uses up their own share and not the player's.
+ * uses up their own share and not the player's. A request that will be refused is not counted.
  */
-const walletKey = (client: string, address: string) => `${client} ${address}`;
+@Injectable()
+class WalletLimitGuard implements CanActivate {
+  private readonly limits: Limits;
+  private readonly reflector: Reflector;
 
-function lovelace(value: unknown): bigint {
-  return BigInt(stringMatching(value, /^(0|[1-9]\d{0,18})$/, 'Amounts are lovelace, as a string of digits.'));
-}
+  constructor(@Inject(LIMITS) limits: Limits, @Inject(Reflector) reflector: Reflector) {
+    this.limits = limits;
+    this.reflector = reflector;
+  }
 
-function game(body: JsonObject): { game?: string } {
-  if (body['game'] === undefined) return {};
-  return { game: stringMatching(body['game'], SLUG, '"game" must be the slug of a game.') };
-}
-
-async function jsonBody(request: IncomingMessage, fields: string[], limit = SMALL_BODY): Promise<JsonObject> {
-  requireJsonType(request);
-  return objectWith(parseJson(await readBody(request, limit)), fields);
-}
-
-const ROUTES: Route[] = [
-  {
-    method: 'GET',
-    path: /^\/v1\/info$/,
-    handle: async ({ core }) => infoJson(await core.info()),
-  },
-  {
-    method: 'POST',
-    path: /^\/v1\/deposits$/,
-    async handle({ core, depositsByWallet }, { request, client }) {
-      const body = await jsonBody(request, ['address', 'amount', 'game']);
-      const address = walletAddress(body['address']);
-      const amount = lovelace(body['amount']);
-      const { origin } = request.headers;
-      const deposit = { address, amount, ...game(body), ...(origin === undefined ? {} : { origin }) };
-      depositsByWallet.take(walletKey(client, address));
-      // The core asks `GameGate` whether this game and origin may deposit.
-      return depositJson(await core.buildDeposit(deposit));
-    },
-  },
-  {
-    method: 'POST',
-    path: /^\/v1\/withdrawals$/,
-    async handle({ core, withdrawalsByWallet }, { request, client }) {
-      const body = await jsonBody(request, ['address', 'amount', 'game']);
-      const address = walletAddress(body['address']);
-      const amount = body['amount'] === 'all' ? 'all' : lovelace(body['amount']);
-      const withdrawal = { address, amount, ...game(body) } as const;
-      withdrawalsByWallet.take(walletKey(client, address));
-      return builtJson(await core.buildWithdrawal(withdrawal));
-    },
-  },
-  {
-    method: 'POST',
-    path: /^\/v1\/refunds$/,
-    async handle({ core }, { request }) {
-      const body = await jsonBody(request, ['ref']);
-      const ref = stringMatching(body['ref'], /^[0-9a-f]{64}#(0|[1-9]\d{0,4})$/, '"ref" must be txHash#index.');
-      return builtJson(await core.buildRefund({ ref }));
-    },
-  },
-  {
-    method: 'POST',
-    path: /^\/v1\/transactions\/([^/]*)\/submit$/,
-    async handle({ core }, { request, param }) {
-      const txId = stringMatching(param, TX_ID, 'A transaction id is 64 lower case hex characters.');
-      const body = await jsonBody(request, ['txCbor'], TRANSACTION_BODY);
-      const txCbor = stringMatching(body['txCbor'], /^(?:[0-9a-fA-F]{2})+$/, '"txCbor" must be hex.');
-      const result = await core.submit({ txId, txCbor });
-      return { txId: result.txId };
-    },
-  },
-  {
-    method: 'GET',
-    path: /^\/v1\/transfers\/([^/]*)$/,
-    async handle({ core }, { param }) {
-      const transfer = await core.transfer(
-        stringMatching(param, TX_ID, 'A transaction id is 64 lower case hex characters.'),
-      );
-      if (!transfer) throw notFound();
-      return transferJson(transfer);
-    },
-  },
-  {
-    method: 'GET',
-    path: /^\/v1\/transfers$/,
-    async handle({ core }, { query }) {
-      const [first, ...rest] = [...query];
-      if (first?.[0] !== 'address' || rest.length > 0) throw badRequest('Expected ?address=.');
-      return { transfers: (await core.transfers(walletAddress(first[1]))).map(transferJson) };
-    },
-  },
-];
-
-export async function handlePublic(
-  api: PublicApi,
-  request: IncomingMessage,
-  response: ServerResponse,
-  path: string,
-  query: string,
-): Promise<void> {
-  try {
-    let route: Route | undefined;
-    let param = '';
-    for (const candidate of ROUTES) {
-      const match = candidate.path.exec(path);
-      if (match) {
-        route = candidate;
-        param = match[1] ?? '';
-        break;
-      }
-    }
-
-    // Every origin, and before anything can fail, so that a page can read why it was refused.
-    // Which game may deposit is `GameGate`'s to say; CORS would only hide its answer.
-    response.setHeader('access-control-allow-origin', '*');
-    if (!route) throw notFound();
-
-    if (request.method === 'OPTIONS') {
-      response.writeHead(204, {
-        'access-control-allow-methods': route.method,
-        'access-control-allow-headers': 'Content-Type',
-        'access-control-max-age': '600',
-      });
-      response.end();
-      return;
-    }
-    if (request.method !== route.method) {
-      throw new HttpError(405, 'METHOD_NOT_ALLOWED', 'This method is not allowed here.', {
-        allow: `${route.method}, OPTIONS`,
-      });
-    }
-    const client = clientAddress(request, api.trustedProxyHeader);
-    api.byClient.take(client);
-    if (!api.core.isActive()) throw unavailable();
-
-    const call = { request, client, query: new URLSearchParams(query), param };
-    sendJson(response, 200, await route.handle(api, call));
-  } catch (error) {
-    sendError(response, error, api.logError);
+  canActivate(context: ExecutionContext): boolean {
+    const { bucket, schema } = this.reflector.get<WalletRule>(WALLET_RULE, context.getHandler());
+    const incoming = requestOf(context);
+    const body = schema.safeParse(incoming.body);
+    if (body.success) this.limits[bucket].take(`${incoming.clientKey} ${body.data.address}`);
+    return true;
   }
 }
+
+// ---- the routes ----------------------------------------------------------------------------
+
+@ApiTags('players')
+@Controller('v1')
+@UseGuards(ClientLimitGuard, ActiveGuard)
+class PlayersController {
+  private readonly core: BatcherCore;
+
+  constructor(@Inject(BATCHER_CORE) core: BatcherCore) {
+    this.core = core;
+  }
+
+  @Get('info')
+  async info() {
+    return infoJson(await this.core.info());
+  }
+
+  @Post('deposits')
+  @HttpCode(200)
+  @UseGuards(new JsonBodyGuard(SMALL_BODY), WalletLimitGuard)
+  @WalletLimited({ bucket: 'deposits', schema: depositRequest })
+  @ApiBody({ schema: bodySchema(depositRequest) })
+  async deposit(
+    @Body(new ZodPipe(depositRequest)) body: z.output<typeof depositRequest>,
+    @Headers('origin') origin: string | undefined,
+  ) {
+    // The core asks `GameGate` whether this game and origin may deposit.
+    return depositJson(await this.core.buildDeposit({ ...body, ...(origin !== undefined && { origin }) }));
+  }
+
+  @Post('withdrawals')
+  @HttpCode(200)
+  @UseGuards(new JsonBodyGuard(SMALL_BODY), WalletLimitGuard)
+  @WalletLimited({ bucket: 'withdrawals', schema: withdrawalRequest })
+  @ApiBody({ schema: bodySchema(withdrawalRequest) })
+  async withdraw(@Body(new ZodPipe(withdrawalRequest)) body: z.output<typeof withdrawalRequest>) {
+    return builtJson(await this.core.buildWithdrawal(body));
+  }
+
+  @Post('refunds')
+  @HttpCode(200)
+  @UseGuards(new JsonBodyGuard(SMALL_BODY))
+  @ApiBody({ schema: bodySchema(refundRequest) })
+  async refund(@Body(new ZodPipe(refundRequest)) body: z.output<typeof refundRequest>) {
+    return builtJson(await this.core.buildRefund(body));
+  }
+
+  @Post('transactions/:txId/submit')
+  @HttpCode(200)
+  @UseGuards(TxIdGuard, new JsonBodyGuard(TRANSACTION_BODY))
+  @ApiBody({ schema: bodySchema(submitRequest) })
+  async submit(
+    @Param('txId') txId: string,
+    @Body(new ZodPipe(submitRequest)) body: z.output<typeof submitRequest>,
+  ) {
+    const result = await this.core.submit({ txId, txCbor: body.txCbor });
+    return { txId: result.txId };
+  }
+
+  @Get('transfers/:txId')
+  async transfer(@Param('txId', new TxIdPipe()) txId: string) {
+    const transfer = await this.core.transfer(txId);
+    if (!transfer) throw notFound();
+    return transferJson(transfer);
+  }
+
+  @Get('transfers')
+  @ApiQuery({ name: 'address', type: String })
+  async transfers(@RawQuery(new AddressQueryPipe()) wallet: string) {
+    return { transfers: (await this.core.transfers(wallet)).map(transferJson) };
+  }
+}
+
+@Module({
+  controllers: [PlayersController],
+  providers: [
+    ActiveGuard,
+    ClientLimitGuard,
+    WalletLimitGuard,
+    {
+      provide: LIMITS,
+      inject: [CONFIG, CLOCK],
+      useFactory: ({ rateLimit }: Pick<Config, 'rateLimit'>, now: () => number): Limits => ({
+        byClient: createRateLimiter(rateLimit.ipPerMinute, now),
+        deposits: createRateLimiter(rateLimit.addressPerMinute, now),
+        withdrawals: createRateLimiter(rateLimit.addressPerMinute, now),
+      }),
+    },
+  ],
+})
+export class PlayersModule {}

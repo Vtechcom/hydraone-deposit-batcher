@@ -1,4 +1,5 @@
-// Reading what a caller sends. Bodies are limited in size.
+// The bytes a caller sends. Bodies are read by the guards, after what can be refused without
+// them, and are limited in size; no body parser of the framework runs.
 
 import type { IncomingMessage } from 'node:http';
 import { badRequest, HttpError } from './respond.ts';
@@ -35,36 +36,12 @@ export function requireJsonType(request: IncomingMessage): void {
   }
 }
 
-export type JsonObject = Record<string, unknown>;
-
-const isObject = (value: unknown): value is JsonObject =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-export function jsonObject(value: unknown, what = 'The body'): JsonObject {
-  if (!isObject(value)) throw badRequest(`${what} must be a JSON object.`);
-  return value;
-}
-
-/** `value` as an object with no other fields than `fields`, as the player API takes them. */
-export function objectWith(value: unknown, fields: string[]): JsonObject {
-  const object = jsonObject(value);
-  if (Object.keys(object).some((key) => !fields.includes(key))) {
-    throw badRequest(`The body has a field that is not expected; expected: ${fields.join(', ')}.`);
-  }
-  return object;
-}
-
 export function parseJson(body: Buffer): unknown {
   try {
     return JSON.parse(body.toString('utf8')) as unknown;
   } catch {
     throw badRequest('The body is not valid JSON.');
   }
-}
-
-export function stringMatching(value: unknown, pattern: RegExp, message: string): string {
-  if (typeof value !== 'string' || !pattern.test(value)) throw badRequest(message);
-  return value;
 }
 
 /** A game slug, as in `hydraone.json`. Deliberately no narrower than what the portal allows. */

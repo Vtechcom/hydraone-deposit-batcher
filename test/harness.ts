@@ -65,7 +65,7 @@ export async function startService(options: ServiceOptions = {}): Promise<Servic
   const registry = connected ? openGameRegistry(':memory:') : null;
   const core = createFakeCore(createGameGate(registry));
   const errors: unknown[] = [];
-  const server = createApiServer({
+  const server = await createApiServer({
     core,
     config,
     registry,

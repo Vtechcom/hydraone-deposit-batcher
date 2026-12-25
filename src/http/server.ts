@@ -1,19 +1,56 @@
-// The HTTP server: `/healthz`, the players' API and the admin API. `node:http` is enough for a
-// dozen routes, needs no dependency and hands over the raw request line and bytes that the admin
-// signature covers.
+// The application on Express: what the router and the server are set to, and how it is made from
+// the module that provides its parts.
 
-import { createServer, type Server } from 'node:http';
+import 'reflect-metadata';
+import type { Server } from 'node:http';
+import { Module, type DynamicModule, type LoggerService } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { ExpressAdapter, type NestExpressApplication } from '@nestjs/platform-express';
+import express from 'express';
 import type { Config } from '../config.ts';
 import type { GameRegistry } from '../games/registry.ts';
 import type { BatcherCore, OperatorWarning } from '../ports.ts';
-import { handleAdmin, type AdminApi } from './admin-api.ts';
-import { createRateLimiter } from './limits.ts';
-import { handlePublic, type PublicApi } from './public-api.ts';
-import { sendJson } from './respond.ts';
+import { BATCHER_CORE, CLOCK, CONFIG, GAME_REGISTRY, LOG_ERROR, OPERATOR_WARNINGS } from '../tokens.ts';
+import { ApiModule } from './api.module.ts';
+import { setupDocs } from './docs.ts';
+import { edge } from './edge.ts';
+
+export type HttpConfig = Pick<Config, 'controlPlane' | 'trustedProxyHeader' | 'rateLimit'> & { docs?: boolean };
+
+@Module({})
+class RootModule {}
+
+/** `platform` is a global module that provides the tokens the API asks for. */
+export async function createApp(
+  platform: DynamicModule,
+  logger: LoggerService | false = false,
+): Promise<NestExpressApplication> {
+  const instance = express();
+  // Paths are matched to the letter. Set before the adapter, which creates the router.
+  instance.set('case sensitive routing', true);
+  instance.set('strict routing', true);
+  instance.set('etag', false);
+  instance.disable('x-powered-by');
+  const adapter = new ExpressAdapter(instance);
+
+  const app = await NestFactory.create<NestExpressApplication>(
+    { module: RootModule, imports: [platform, ApiModule] },
+    adapter,
+    // No body parser: guards read the bytes. A failure to start is thrown to the caller.
+    { bodyParser: false, logger, abortOnError: false },
+  );
+  app.use(edge(app.get<(error: unknown) => void>(LOG_ERROR, { strict: false })));
+  if (app.get<HttpConfig>(CONFIG, { strict: false }).docs) setupDocs(app);
+
+  const server = app.getHttpServer();
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
+  return app;
+}
 
 export interface ServerOptions {
   core: BatcherCore;
-  config: Pick<Config, 'controlPlane' | 'trustedProxyHeader' | 'rateLimit'>;
+  config: HttpConfig;
   /** The games registry; used only with the portal's key configured. */
   registry: GameRegistry | null;
   logError: (error: unknown) => void;
@@ -22,42 +59,21 @@ export interface ServerOptions {
   now?: () => number;
 }
 
-export function createApiServer(options: ServerOptions): Server {
+@Module({})
+class GivenPartsModule {}
+
+/** The API over parts that are already made, not yet listening: what the tests start. */
+export async function createApiServer(options: ServerOptions): Promise<Server> {
   const { core, config, registry, logError, warnings = () => [], now = Date.now } = options;
-  const { controlPlane, trustedProxyHeader, rateLimit } = config;
-  const publicApi: PublicApi = {
-    core,
-    trustedProxyHeader,
-    byClient: createRateLimiter(rateLimit.ipPerMinute, now),
-    // Apart, so that asking for deposits in someone's name does not stop their withdrawals.
-    depositsByWallet: createRateLimiter(rateLimit.addressPerMinute, now),
-    withdrawalsByWallet: createRateLimiter(rateLimit.addressPerMinute, now),
-    logError,
-  };
-  const adminApi: AdminApi = {
-    core,
-    admin: controlPlane && registry ? { ...controlPlane, registry } : null,
-    warnings,
-    now,
-    logError,
-  };
-
-  const server = createServer((request, response) => {
-    const url = request.url ?? '/';
-    const split = url.indexOf('?');
-    const path = split < 0 ? url : url.slice(0, split);
-    const query = split < 0 ? '' : url.slice(split + 1);
-
-    if (path === '/healthz') {
-      // 200 while the process lives; a closed head or an empty fee wallet is not a reason to restart it.
-      sendJson(response, 200, { status: 'ok', active: core.isActive() });
-    } else if (path === '/v1/admin' || path.startsWith('/v1/admin/')) {
-      void handleAdmin(adminApi, request, response, path);
-    } else {
-      void handlePublic(publicApi, request, response, path, query);
-    }
-  });
-  server.headersTimeout = 15_000;
-  server.requestTimeout = 30_000;
-  return server;
+  const parts = [
+    { provide: BATCHER_CORE, useValue: core },
+    { provide: CONFIG, useValue: config },
+    { provide: GAME_REGISTRY, useValue: registry },
+    { provide: LOG_ERROR, useValue: logError },
+    { provide: OPERATOR_WARNINGS, useValue: warnings },
+    { provide: CLOCK, useValue: now },
+  ];
+  const app = await createApp({ module: GivenPartsModule, global: true, providers: parts, exports: parts });
+  await app.init();
+  return app.getHttpServer();
 }
