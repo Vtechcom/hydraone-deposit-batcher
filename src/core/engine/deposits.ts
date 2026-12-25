@@ -8,6 +8,7 @@ import { ChainUnavailable, type TxOnChain } from '../chain/api.ts';
 import { readHydraDeposit, readOrder, type Commit } from '../contract.ts';
 import { msToSlot, parseRef, refOf, slotToMs, sortInputs, type Utxo } from '../ledger.ts';
 import { BATCH_SIZE, selectDeposits, type DepositRules } from '../select.ts';
+import { MAX_FEE } from '../settings.ts';
 import type { Job, JobOrder } from '../store.ts';
 import { buildBatchDeposit, drawNames, FEE_REFUND_LABEL, type OrderUtxo } from '../tx/batch.ts';
 import { NotEnoughFunds } from '../tx/build.ts';
@@ -647,6 +648,10 @@ export async function adoptBatch(engine: Engine, txId: string, { finished = fals
     return;
   }
   if (!orders.length) return;
+  // Somebody who answers for the chain can invent a batch, and a debt is paid from the fee
+  // wallet: a fee this service cannot have asked is owed to nobody until a person has looked.
+  const most = engine.settings.depositFee > MAX_FEE ? engine.settings.depositFee : MAX_FEE;
+  const doubted = orders.filter((o) => !ownOrder(engine, o) && BigInt(o.fee) > most);
   engine.store.atomic(() => {
     for (const o of orders.filter((order) => !ownOrder(engine, order))) {
       engine.store.insertTransfer({
@@ -670,13 +675,23 @@ export async function adoptBatch(engine: Engine, txId: string, { finished = fals
       kind: 'deposit',
       cbor: '',
       validTo: null,
-      data: { orders: orders.map(({ txId: _, ...o }) => o), deadline: deposit.deadline, headId: deposit.headId },
+      data: {
+        orders: orders.map(({ txId: _, ...o }) => (BigInt(o.fee) > most && !ownOrder(engine, o) ? { ...o, fee: '0' } : o)),
+        deadline: deposit.deadline,
+        headId: deposit.headId,
+      },
     });
     job.onChain = true;
     engine.store.saveJob(job);
     settleOrders(engine, job, 'batched');
     if (recovered) returned(engine, job, refunded);
   });
+  for (const { ref, fee } of doubted) {
+    const claim = `the batch ${txId} read from the chain claims a fee of ${fee} lovelace for ${ref}`;
+    const message = `${claim}, more than this service ever asks: no debt is kept for it; look at it`;
+    warn(engine, `fee-doubted-${ref}`, message, { txId, ref, fee }, 'fee-doubted');
+    engine.trace.batch(txId, 'batch-fee-doubted', 'A fee in it is more than this service ever asks: no debt is kept');
+  }
   engine.log('info', 'rebuilt', { txId, orders: orders.length });
   engine.trace.did('batch-rebuilt', `read ${txId} again from the chain`, { txId }, txId);
   engine.trace.batch(txId, 'batch-rebuilt', 'Read again from the chain');

@@ -207,6 +207,14 @@ const STRINGS = {
   'st.resetPending': ['Saving goes back to {value}.', 'Khi lưu sẽ trở về {value}.'],
   'st.resetSecret': ["Saving goes back to the environment's value.", 'Khi lưu sẽ dùng lại giá trị của môi trường.'],
   'st.undo': ['Undo', 'Hoàn tác'],
+  'st.origins': [
+    'Only these origins: {origins}. To allow another, add it to CONSOLE_ALLOWED_ORIGINS and deploy again.',
+    'Chỉ nhận các origin: {origins}. Muốn thêm, đưa vào biến CONSOLE_ALLOWED_ORIGINS rồi deploy lại.',
+  ],
+  'st.noOrigins': [
+    'No origin is allowed yet. Add one to CONSOLE_ALLOWED_ORIGINS and deploy again.',
+    'Chưa cho phép origin nào. Đưa vào biến CONSOLE_ALLOWED_ORIGINS rồi deploy lại.',
+  ],
   'st.range': ['From {min} to {max}', 'Từ {min} tới {max}'],
   'st.min': ['At least {min}', 'Ít nhất {min}'],
   'st.max': ['At most {max}', 'Nhiều nhất {max}'],

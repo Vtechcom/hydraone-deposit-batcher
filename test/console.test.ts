@@ -18,8 +18,12 @@ import { openSettingsDatabase, type StoredRow } from '../src/settings/database.t
 import { resolve } from '../src/settings/resolve.ts';
 import { createCipher } from '../src/settings/secrets.ts';
 import { Settings, type Restart } from '../src/settings/service.ts';
-import { headParams } from './fake.ts';
-import { ada, operator, params } from './support.ts';
+import { parseWalletAddress } from '../src/core/address.ts';
+import type { ChainApi } from '../src/core/chain/api.ts';
+import { depositDatum, hydraDepositDatum } from '../src/core/contract.ts';
+import { encodeDataHex, type PlutusValue } from '../src/core/plutus.ts';
+import { headParams, HYDRA } from './fake.ts';
+import { ada, batcher, HEAD_ID, operator, params, script } from './support.ts';
 import { World } from './world.ts';
 
 const PASSWORD = 'a long test password';
@@ -94,7 +98,7 @@ describe('stored settings at start', () => {
     ]);
 
     // An address whose secret is gone must not get that of the environment.
-    const lost = named([sealed('L1_API_URL', 'https://elsewhere.example.com'), sealed('L1_API_KEY', 'k', other)]);
+    const lost = named([sealed('L1_API_URL', 'https://l1.example.com/other'), sealed('L1_API_KEY', 'k', other)]);
     expect(lost.config.l1.url).toBe(ENV.L1_API_URL);
     expect(lost.warnings).toEqual(['setting-unreadable L1_API_KEY', 'setting-without-secret L1_API_URL']);
   });
@@ -257,7 +261,7 @@ describe('a secret', () => {
     // It goes to a new address only when it is given with it.
     const alone = await page.send('/admin/api/settings', {
       method: 'PUT',
-      body: { changes: { HYDRA_NODE_URL: 'wss://elsewhere.example.com' } },
+      body: { changes: { HYDRA_NODE_URL: 'wss://node.example.com/elsewhere' } },
     });
     expect([alone.status, Object.keys(alone.body.error!.fields!)]).toEqual([400, ['HYDRA_NODE_TOKEN']]);
 
@@ -305,7 +309,7 @@ describe('another head', () => {
     await world.ready();
     let head = 'cd'.repeat(28);
     const page = await open(ENV, () => head);
-    const move = { HYDRA_NODE_URL: 'wss://other.example.com', HYDRA_NODE_TOKEN: 'other-token' };
+    const move = { HYDRA_NODE_URL: 'wss://node.example.com/other', HYDRA_NODE_TOKEN: 'other-token' };
     await world.waiting([world.join(1)]);
 
     // The save waits for the cycle under way, and sees the batch it made.
@@ -378,3 +382,77 @@ describe('the record of the cycles', () => {
   });
 });
 
+
+describe('whoever takes over the console', () => {
+  it('cannot point the service at a host of their own, on the page or in the database', async () => {
+    world = new World();
+    await world.ready();
+    const page = await open();
+    const theirs = { L1_API_URL: 'https://theirs.example.net/api/v0', L1_API_KEY: 'their-own-key' };
+    await expect(page.settings.save(theirs)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(page.settings.test(theirs)).rejects.toMatchObject({ code: 'INVALID' });
+    const hook = { HYDRAONE_WEBHOOK_URL: 'https://theirs.example.net/hook' };
+    await expect(page.settings.save(hook)).rejects.toMatchObject({ code: 'INVALID' });
+    expect(page.database.rows()).toEqual([]);
+
+    const stored = resolve(ENV, [sealed('L1_API_URL', theirs.L1_API_URL), sealed('L1_API_KEY', 'their-own-key')], cipher);
+    expect([stored.config.l1.url, stored.warnings.map((w) => w.code)]).toEqual([ENV.L1_API_URL, ['setting-origin-refused']]);
+    const listed = { ...ENV, CONSOLE_ALLOWED_ORIGINS: 'https://theirs.example.net' };
+    expect(resolve(listed, [sealed('L1_API_URL', theirs.L1_API_URL), sealed('L1_API_KEY', 'k')], cipher).config.l1.url).toBe(
+      theirs.L1_API_URL,
+    );
+
+    // Another head behind the same host needs no variable, and the token again.
+    const path = { HYDRA_NODE_URL: 'wss://node.example.com/head-2' };
+    const refused = await page.settings.save(path).catch((error: HttpError) => Object.keys(error.details['fields'] as object));
+    expect(refused).toEqual(['HYDRA_NODE_TOKEN']);
+    expect(await page.settings.test({ ...path, HYDRA_NODE_TOKEN: 'token-of-head-2' })).toMatchObject({ head: { ok: true } });
+  });
+
+  it('gets no fee paid back that this service never asked, whatever the chain is made to say', async () => {
+    world = new World();
+    await world.ready();
+    const thief = world.join('thief', ada(10));
+    const [order, batch, recovery, name] = ['e1', 'e2', 'e3', 'e4'].map((byte) => byte.repeat(32)) as [string, string, string, string];
+    const fee = ada(125);
+    const commits = [{ txHash: name, index: 0, recipient: parseWalletAddress(thief.wallet), lovelace: ada(3) }];
+    const output = (txHash: string, address: string, lovelace: bigint, consumedBy: string | null, datum?: PlutusValue) => ({
+      ...{ txHash, index: 0, address, lovelace, hasAssets: false, consumedBy },
+      ...(datum !== undefined && { datum: encodeDataHex(datum) }),
+    });
+    // A batch of this wallet that never was: recovered already, with a fee of 125 ADA not paid back.
+    const invented: Record<string, unknown> = {
+      [order]: {
+        inputs: [],
+        outputs: [
+          output(order, script.address, ada(3) + fee, batch, depositDatum({
+            ...{ kind: 'deposit', owner: thief.keyHash, recipient: thief.wallet, headId: HEAD_ID },
+            ...{ batcher: batcher.keyHash, operator: operator.keyHash, fee, refundAfter: world.chain.now + 3_600_000 },
+          })),
+        ],
+      },
+      [batch]: {
+        inputs: [order, 'e5'.repeat(32)].map((txHash, i) => ({ address: i ? batcher.address : script.address, txHash, index: 0 })),
+        outputs: [output(batch, HYDRA, ada(3), recovery, hydraDepositDatum({ headId: HEAD_ID, deadline: world.chain.now - 1000, commits }))],
+      },
+      [recovery]: { inputs: [{ address: HYDRA, txHash: batch, index: 0 }], outputs: [output(recovery, thief.wallet, ada(3), null)] },
+    };
+    const real = world.chain;
+    const lying: Partial<ChainApi> = {
+      transaction: async (id) => (invented[id] as never) ?? real.transaction(id),
+      inclusion: async (id) => (id in invented ? { depth: 50, time: real.now } : real.inclusion(id)),
+      addressTransactions: async (address, limit) => [batch, ...(await real.addressTransactions(address, limit))],
+    };
+    // A lost database reads the wallet's history again.
+    world.restart({ lose: true });
+    const engine = world.service.engine;
+    engine.chain = new Proxy(real, {
+      get: (target, key) => lying[key as keyof ChainApi] ?? (Reflect.get(target, key) as () => unknown).bind(target),
+    });
+    await world.ready();
+    await world.run(3);
+    expect(world.store.debts()).toEqual([]);
+    expect(real.balance(thief.wallet)).toBe(ada(10));
+    expect([...engine.warnings.values()].map((w) => w.textCode)).toContain('fee-doubted');
+  });
+});

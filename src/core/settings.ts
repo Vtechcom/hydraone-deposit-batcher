@@ -40,6 +40,12 @@ export interface CoreConfig {
   contractParamsPath: string;
 }
 
+/**
+ * The most a deposit fee this service asks can be, but for a higher one the environment sets: the
+ * console sets no more, and a fee read from the chain above it creates no debt.
+ */
+export const MAX_FEE = 10_000_000n;
+
 /** 10 ADA and the fees of a full batch, which may all have to be given back. */
 export const defaultPauseBelow = (fee: bigint): bigint => 10_000_000n + BigInt(BATCH_SIZE) * fee;
 

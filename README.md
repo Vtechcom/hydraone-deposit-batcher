@@ -89,9 +89,13 @@ A page at `https://<batcher>/admin` shows the head, the wallets, every cycle of 
 
 **Settings.** A value saved on the console comes before the environment variable, which comes before the default; each setting shows which is in use and can be put back to the environment. Limits and pace apply from the next cycle. The connection settings (the head, the L1 API, the portal's key and the webhook) are saved only if the head's node and the L1 API answer, and the service then restarts itself within the process; if it cannot start with them, the values before come back and a warning says so. The head cannot be changed while a deposit or withdrawal batch is open. A new fee applies to deposits built after it: an order a player already signed keeps the fee it was built with.
 
-Never changeable on the page: the batcher's key (only its address is shown), `OPERATOR_KEY_HASH`, `CARDANO_NETWORK`, `ADMIN_PASSWORD`, `TRUSTED_PROXY_HEADER`, `PORT`, `DATA_DIR`, the contract files. Whoever takes over the page can change limits and connections, and cannot take the key or send the fees elsewhere.
+Never changeable on the page: the batcher's key (only its address is shown), `OPERATOR_KEY_HASH`, `CARDANO_NETWORK`, `ADMIN_PASSWORD`, `TRUSTED_PROXY_HEADER`, `CONSOLE_ALLOWED_ORIGINS`, `PORT`, `DATA_DIR`, the contract files.
 
-**Secrets.** Tokens and keys are written and never shown again. They are kept in the database encrypted with a key made from `BATCHER_SIGNING_KEY`, so a new signing key makes them unreadable: they then count as not saved, with a warning. A stored secret is not sent to a new address: when the address of the head's node or of the L1 API changes to another host, its token or key has to be entered again.
+**Where the page may point.** The address of the head's node, of the L1 API and of the webhook may only be on the origin of the same variable in the environment, or on one listed in `CONSOLE_ALLOWED_ORIGINS`, separated by commas: `https://` or `wss://`, or `http://` and `ws://` for this machine. `ws://` and `wss://` count as `http://` and `https://` of the same host. Another head behind the same host needs nothing but its path and its token. A value saved earlier whose origin is no longer allowed is left out with a warning.
+
+**What an intruder can do.** The service believes the node and the L1 API it is pointed at. Whoever takes over the page cannot take the batcher's or the operator's key, cannot spend the fee pot, and cannot point the service at a host that is not allowed. They can change the limits, the fee up to 10 ADA among them, pause deposits, and point the service at anything behind an allowed origin. If they control something there, such as a head of their own on a host that serves several, the deposits players sign from then on go to that head, and what a node or API there says can make the service pay from its fee wallet. So allow only hosts you run or trust, and put a second lock such as Cloudflare Access in front of `/admin`.
+
+**Secrets.** Tokens and keys are written and never shown again. They are kept in the database encrypted with a key made from `BATCHER_SIGNING_KEY`, so a new signing key makes them unreadable: they then count as not saved, with a warning. A stored secret is not sent to a new address: when the address of the head's node or of the L1 API changes, its path included, its token or key has to be entered again.
 
 **If a saved value stops the service from starting**, it is left out with a warning and the environment is used. `SETTINGS_FROM_ENV=true` leaves out everything saved, which is also the way back after a change that starts but does not work.
 
@@ -153,6 +157,7 @@ A missing or wrong variable stops the service at start with its name, never its 
 | `SWAGGER_ENABLED` | no | `true` serves the API documentation at `/docs`, `false` does not. Unset: off with `NODE_ENV=production`, which the image sets, and on otherwise. |
 | `ADMIN_PASSWORD` | no, secret | Opens [the console](#the-console) at `/admin`, at least 16 characters. Without it `/admin` answers 404. |
 | `SETTINGS_FROM_ENV` | no | `true` leaves out every setting saved on the console. |
+| `CONSOLE_ALLOWED_ORIGINS` | no | Origins [the console](#the-console) may point the head, the L1 API and the webhook at, beside those of their own variables. Separated by commas. |
 | `PORT`, `DATA_DIR` | no | 3000 and `./data` (`/data` in the image). |
 
 `fees collect` reads `CARDANO_NETWORK`, `L1_API_URL`, `L1_API_KEY`, `L1_REQUESTS_PER_SECOND`, `BATCHER_BLUEPRINT`, `BATCHER_PARAMS` and `OPERATOR_SIGNING_KEY`, the operator's key itself, which the service never reads.

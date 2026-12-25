@@ -250,6 +250,18 @@ const CODES: Record<string, Sentence[]> = {
     'The stored {name} is left out: there is no stored {secret} for it',
     'Bỏ qua {name} đã lưu vì chưa lưu {secret} đi kèm',
   ),
+  'setting-origin-refused': one(
+    'The stored {name} is left out: its origin is neither that of the environment nor in CONSOLE_ALLOWED_ORIGINS',
+    'Bỏ qua {name} đã lưu: origin của nó không phải của biến môi trường và không có trong CONSOLE_ALLOWED_ORIGINS',
+  ),
+  'fee-doubted': one(
+    'A batch read from the chain ({txId:tx}) claims a fee of {fee:ada} for one order, more than this service ever asks. No debt is kept for it: look at it',
+    'Một lô đọc từ chain ({txId:tx}) ghi phí {fee:ada} cho một lệnh, lớn hơn mọi mức phí dịch vụ từng thu. Không ghi nợ khoản này: cần người xem lại',
+  ),
+  'batch-fee-doubted': one(
+    'A fee in it is more than this service ever asks: no debt is kept for it',
+    'Có khoản phí lớn hơn mọi mức dịch vụ từng thu: không ghi nợ khoản này',
+  ),
   'settings-from-env': one(
     'SETTINGS_FROM_ENV is set: every stored setting is left out',
     'SETTINGS_FROM_ENV đang bật: mọi giá trị đã lưu đều bị bỏ qua',

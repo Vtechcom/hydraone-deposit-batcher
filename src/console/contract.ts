@@ -116,6 +116,8 @@ export interface Setting {
   max: string | null;
   changedAt: number | null;
   applies: 'live' | 'restart' | 'never';
+  /** For an address the console may only point at some origins: those. */
+  origins?: string[];
 }
 
 export interface Change {

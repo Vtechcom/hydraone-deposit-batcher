@@ -2,9 +2,9 @@
 // Anything not here, or marked `never`, can only be changed with the environment variable.
 
 import type { Setting, SettingGroup } from '../console/contract.ts';
-import { AMOUNTS, defaultWarnBelow, INTEGERS, type Config } from '../config.ts';
+import { AMOUNTS, defaultWarnBelow, INTEGERS, webOrigin, type Config } from '../config.ts';
 import { loadSigner } from '../core/keys.ts';
-import { defaultPauseBelow } from '../core/settings.ts';
+import { defaultPauseBelow, MAX_FEE } from '../core/settings.ts';
 
 export interface Definition {
   name: string;
@@ -31,14 +31,33 @@ export const SENT_TO: readonly (readonly [address: string, secret: string])[] = 
   ['L1_API_URL', 'L1_API_KEY'],
 ];
 
+/**
+ * Addresses the console may only point at the origin of the same variable in the environment, or
+ * at one of `CONSOLE_ALLOWED_ORIGINS`: whoever holds the console must not have the service believe,
+ * or send to, a host of their own.
+ */
+export const ORIGIN_BOUND: readonly string[] = ['HYDRA_NODE_URL', 'L1_API_URL', 'HYDRAONE_WEBHOOK_URL'];
+
+export function allowedOrigins(env: Record<string, string | undefined>, name: string, listed: readonly string[]): string[] {
+  const own = webOrigin(env[name]?.trim() ?? '');
+  return [...new Set([...(own === null ? [] : [own]), ...listed])];
+}
+
+/** Where a secret goes to: the origin, the path and the query. */
+export function addressKey(value: string | null | undefined): string | null {
+  const text = value?.trim();
+  if (!text) return null;
+  const origin = webOrigin(text);
+  if (origin === null) return null;
+  const { pathname, search } = new URL(text);
+  return `${origin}${pathname.replace(/\/+$/, '')}${search}`;
+}
+
 /** Variables of which all of a group are there or none. */
 export const GROUPS: readonly (readonly string[])[] = [
   ['CONTROL_PLANE_KEY_ID', 'CONTROL_PLANE_SECRET'],
   ['HYDRAONE_WEBHOOK_URL', 'HYDRAONE_WEBHOOK_KEY_ID', 'HYDRAONE_WEBHOOK_SECRET'],
 ];
-
-/** The largest fee the console sets; the environment may set more. */
-export const MAX_FEE_ON_CONSOLE = 10_000_000n;
 
 type Read = (config: Config) => string | number | bigint | null | undefined;
 const text = (read: Read) => (config: Config) => {
@@ -103,7 +122,7 @@ export const DEFINITIONS: readonly Definition[] = [
     applies: 'live',
     read: text((c) => c.depositFeeLovelace),
     min: '0',
-    max: String(MAX_FEE_ON_CONSOLE),
+    max: String(MAX_FEE),
   },
   amount('MAX_DEPOSIT_LOVELACE', (c) => c.maxDeposit),
   integer('WITHDRAWALS_PER_DAY', 'limits', 'integer', (c) => c.withdrawalsPerDay),

@@ -48,6 +48,8 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       # `true` leaves out every setting saved on the console.
       SETTINGS_FROM_ENV: ${SETTINGS_FROM_ENV:-}
+      # Origins the console may point at beside those above, separated by commas.
+      CONSOLE_ALLOWED_ORIGINS: ${CONSOLE_ALLOWED_ORIGINS:-}
     expose:
       - '3000'
     volumes:

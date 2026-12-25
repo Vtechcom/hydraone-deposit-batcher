@@ -3,9 +3,17 @@
 // with a warning, so that no save on the console keeps the service down.
 
 import type { Text } from '../console/contract.ts';
-import { ConfigError, loadConfig, readFile, type Config, type ReadSecretFile } from '../config.ts';
+import {
+  ConfigError,
+  loadConfig,
+  parseAllowedOrigins,
+  readFile,
+  webOrigin,
+  type Config,
+  type ReadSecretFile,
+} from '../config.ts';
 import { text } from '../core/record.ts';
-import { GROUPS, isSealed, DEFINITIONS, SENT_TO } from './catalog.ts';
+import { addressKey, allowedOrigins, GROUPS, isSealed, DEFINITIONS, ORIGIN_BOUND, SENT_TO } from './catalog.ts';
 import type { StoredRow } from './database.ts';
 import type { Cipher } from './secrets.ts';
 
@@ -29,11 +37,6 @@ export function effectiveEnv(env: Env, values: Values): Env {
   return out;
 }
 
-const originOf = (value: string | undefined): string | null => {
-  const trimmed = value?.trim();
-  return trimmed && URL.canParse(trimmed) ? new URL(trimmed).origin : null;
-};
-
 /**
  * Addresses of `values` that would be sent a secret of the environment: an address other than the
  * environment's is used only with a secret stored for it.
@@ -41,7 +44,7 @@ const originOf = (value: string | undefined): string | null => {
 export function addressesWithoutSecret(env: Env, values: Values): { address: string; secret: string }[] {
   return SENT_TO.flatMap(([address, secret]) => {
     const value = values.get(address);
-    if (value === undefined || values.has(secret) || originOf(value) === originOf(env[address])) return [];
+    if (value === undefined || values.has(secret) || addressKey(value) === addressKey(env[address])) return [];
     return [{ address, secret }];
   });
 }
@@ -83,6 +86,14 @@ export function resolve(
     const message = `The stored value of ${name} would stop the start and is left out.`;
     warnings.push(text('setting-ignored', message, { name }));
   };
+  const listed = parseAllowedOrigins(env['CONSOLE_ALLOWED_ORIGINS']).origins;
+  for (const name of ORIGIN_BOUND) {
+    const value = values.get(name);
+    if (value === undefined || allowedOrigins(env, name, listed).includes(webOrigin(value) ?? '')) continue;
+    values.delete(name);
+    const message = `The stored ${name} is left out: its origin is neither that of the environment nor in CONSOLE_ALLOWED_ORIGINS.`;
+    warnings.push(text('setting-origin-refused', message, { name }));
+  }
   for (;;) {
     for (const { address, secret } of addressesWithoutSecret(env, values)) {
       values.delete(address);

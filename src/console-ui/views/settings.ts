@@ -146,7 +146,15 @@ function row(group: SettingGroup, setting: Setting): HTMLElement {
   const error = next && 'problem' in next ? next.problem : serverErrors.get(setting.name);
   const id = `f-${setting.name}`;
   const typed = draft && draft !== 'reset' ? draft.text : null;
-  const help = secret ? t('st.secretHint') : masked(setting) ? t('st.maskedHint') : (range(setting) ?? '');
+  const allowed = setting.origins;
+  const help = secret
+    ? t('st.secretHint')
+    : [
+        masked(setting) ? t('st.maskedHint') : (range(setting) ?? ''),
+        allowed === undefined ? '' : allowed.length ? t('st.origins', { origins: allowed.join(', ') }) : t('st.noOrigins'),
+      ]
+        .filter(Boolean)
+        .join(' ');
 
   return h(
     'div',

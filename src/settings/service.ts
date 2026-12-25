@@ -3,10 +3,20 @@
 // and the application is then made again from what is stored (host.ts).
 
 import type { BatchRow, Change, Check, Setting, SettingGroup, Text } from '../console/contract.ts';
-import { ConfigError, loadConfig, readFile, type Config, type ReadSecretFile } from '../config.ts';
+import { ConfigError, loadConfig, readFile, webOrigin, type Config, type ReadSecretFile } from '../config.ts';
+import { MAX_FEE } from '../core/settings.ts';
 import { HttpError, unavailable } from '../http/respond.ts';
 import type { ConsoleCore, Page } from '../ports.ts';
-import { DEFINITIONS, GROUPS, isSealed, MAX_FEE_ON_CONSOLE, SENT_TO, type Definition } from './catalog.ts';
+import {
+  addressKey,
+  allowedOrigins,
+  DEFINITIONS,
+  GROUPS,
+  isSealed,
+  ORIGIN_BOUND,
+  SENT_TO,
+  type Definition,
+} from './catalog.ts';
 import type { Checks, HeadCheck } from './check.ts';
 import type { NewChange, SettingsDatabase, StoredRow } from './database.ts';
 import { effectiveEnv, type Env, type Values } from './resolve.ts';
@@ -55,8 +65,6 @@ export function maskUrl(value: string): string {
 
 const invalid = (fields: Record<string, string>) =>
   new HttpError(400, 'INVALID', 'Some values cannot be used.', {}, { fields });
-
-const originOf = (value: string | null): string | null => (value && URL.canParse(value) ? new URL(value).origin : null);
 
 interface Plan {
   candidate: Config;
@@ -113,6 +121,7 @@ export class Settings {
       max: max ?? null,
       changedAt,
       applies,
+      ...(ORIGIN_BOUND.includes(name) && { origins: allowedOrigins(env, name, config.consoleOrigins) }),
     };
   }
 
@@ -168,18 +177,26 @@ export class Settings {
       for (const problem of error.problems) fields[/^[A-Z0-9_]+/.exec(problem)?.[0] ?? 'changes'] ??= problem;
       throw invalid(fields);
     }
-    if (typeof changes['DEPOSIT_FEE_LOVELACE'] === 'string' && candidate.depositFeeLovelace > MAX_FEE_ON_CONSOLE) {
-      fields['DEPOSIT_FEE_LOVELACE'] = `The console sets a fee of at most ${MAX_FEE_ON_CONSOLE} lovelace (10 ADA).`;
+    if (typeof changes['DEPOSIT_FEE_LOVELACE'] === 'string' && candidate.depositFeeLovelace > MAX_FEE) {
+      fields['DEPOSIT_FEE_LOVELACE'] = `The console sets a fee of at most ${MAX_FEE} lovelace (10 ADA).`;
+    }
+    for (const name of ORIGIN_BOUND) {
+      const value = next.get(name);
+      const allowed = allowedOrigins(env, name, config.consoleOrigins);
+      if (value !== undefined && !allowed.includes(webOrigin(value) ?? '')) {
+        const where = allowed.length ? `only point at ${allowed.join(', ')}` : 'not be set here yet';
+        fields[name] = `${name} may ${where}. Allow another origin with CONSOLE_ALLOWED_ORIGINS in the environment.`;
+      }
     }
 
     const read = (name: string, from: Config) => DEFINITIONS.find((d) => d.name === name)!.read(from);
     // A secret is sent only to the address it was given with, or to that of the environment:
     // otherwise whoever holds the console could have it sent to an address of their own.
     for (const [address, secret] of SENT_TO) {
-      const after = originOf(read(address, candidate));
-      if (after === originOf(env[address]?.trim() ?? null)) continue;
+      const after = addressKey(read(address, candidate));
+      if (after === addressKey(env[address])) continue;
       const given = typeof changes[secret] === 'string';
-      if (!next.has(secret) || (after !== originOf(read(address, config)) && !given)) {
+      if (!next.has(secret) || (after !== addressKey(read(address, config)) && !given)) {
         fields[secret] = `Enter ${secret} again: ${address} points somewhere else, and a stored secret is not sent to a new address.`;
       }
     }

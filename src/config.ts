@@ -56,6 +56,31 @@ export interface Config {
   admin: { password: string } | null;
   /** Every value stored on the console is left out. */
   ignoreStored: boolean;
+  /** Origins the console may point at beside those of the environment. */
+  consoleOrigins: string[];
+}
+
+/** The origin of an address, with `ws` and `wss` counted as `http` and `https`; null when it has none. */
+export function webOrigin(value: string): string | null {
+  if (!URL.canParse(value)) return null;
+  const url = new URL(value);
+  const protocol = url.protocol === 'ws:' ? 'http:' : url.protocol === 'wss:' ? 'https:' : url.protocol;
+  return protocol === 'http:' || protocol === 'https:' ? `${protocol}//${url.host}` : null;
+}
+
+/** `CONSOLE_ALLOWED_ORIGINS`: origins separated by commas, with TLS unless they are of this machine. */
+export function parseAllowedOrigins(text: string | undefined): { origins: string[]; wrong: boolean } {
+  const origins: string[] = [];
+  let wrong = false;
+  for (const entry of (text ?? '').split(',').map((part) => part.trim())) {
+    if (!entry) continue;
+    const origin = webOrigin(entry);
+    const url = origin === null ? null : new URL(entry);
+    const bare = url !== null && url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password;
+    if (bare && (origin!.startsWith('https:') || isLoopback(url.hostname))) origins.push(origin!);
+    else wrong = true;
+  }
+  return { origins, wrong };
 }
 
 /** The numbers with a default: what `loadConfig` takes, and what the console shows. */
@@ -338,12 +363,20 @@ export function loadConfig(env: Env, readSecretFile: ReadSecretFile = readFile):
     'true or false',
   );
 
+  const allowed = parseAllowedOrigins(optional('CONSOLE_ALLOWED_ORIGINS'));
+  if (allowed.wrong) {
+    problems.push(
+      'CONSOLE_ALLOWED_ORIGINS must list origins such as https://node.example.com, separated by commas: no path, and http:// or ws:// only for this machine',
+    );
+  }
+
   // Off in production unless asked for.
   const docs = matching('SWAGGER_ENABLED', optional('SWAGGER_ENABLED') ?? '', /^(true|false)$/, 'true or false');
 
   return read.check({
     admin: password ? { password } : null,
     ignoreStored: fromEnv === 'true',
+    consoleOrigins: allowed.origins,
     port: integer('PORT'),
     docs: docs ? docs === 'true' : optional('NODE_ENV') !== 'production',
     dataDir: optional('DATA_DIR') ?? './data',
@@ -461,7 +494,7 @@ export function coreConfig(config: Config): CoreConfig {
 }
 
 /** `hostname` as `URL` gives it. */
-const isLoopback = (hostname: string) =>
+export const isLoopback = (hostname: string) =>
   hostname === 'localhost' || hostname === '[::1]' || (isIP(hostname) === 4 && hostname.startsWith('127.'));
 
 /** What is allowed but should be known, said once at start. Variable names only. */
